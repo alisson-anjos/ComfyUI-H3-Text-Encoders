@@ -233,6 +233,46 @@ class TestPlatosKey(unittest.TestCase):
         self.assertEqual(tpl_g4, "<Picture 1>: <|image><|image|><image|>{}")
         self.assertEqual(imgs_g4, ["IMG1"])
 
+    def test_vis_lora_hooks_only_affect_vision_modules(self) -> None:
+        import torch.nn as nn
+
+        class DummyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.visual = nn.Module()
+                self.visual.blocks = nn.ModuleList([nn.Module()])
+                self.visual.blocks[0].attn = nn.Module()
+                self.visual.blocks[0].attn.qkv = nn.Linear(8, 8, bias=False)
+                self.vision_model = nn.Module()
+                self.vision_model.encoder = nn.Module()
+                self.vision_model.encoder.layers = nn.ModuleList([nn.Module()])
+                self.vision_model.encoder.layers[0].mlp = nn.Module()
+                self.vision_model.encoder.layers[0].mlp.down_proj = nn.Module()
+                self.vision_model.encoder.layers[0].mlp.down_proj.linear = nn.Linear(8, 8, bias=False)
+                self.language_model = nn.Module()
+                self.language_model.proj = nn.Linear(8, 8, bias=False)
+
+        m = DummyModel()
+        x = torch.ones((1, 4, 8))
+        base_q = m.visual.blocks[0].attn.qkv(x).clone()
+        base_g = m.vision_model.encoder.layers[0].mlp.down_proj.linear(x).clone()
+        base_t = m.language_model.proj(x).clone()
+
+        pairs = {
+            "visual.blocks.0.attn.qkv": (torch.ones((2, 8)), torch.ones((8, 2))),
+            "encoder.layers.0.mlp.down_proj.linear": (torch.ones((2, 8)), torch.ones((8, 2))),
+            "language_model.proj": (torch.ones((2, 8)), torch.ones((8, 2))),
+        }
+        with nodes_mod._apply_vis_lora_hooks(m, pairs, scale=1.0):
+            out_q = m.visual.blocks[0].attn.qkv(x)
+            out_g = m.vision_model.encoder.layers[0].mlp.down_proj.linear(x)
+            out_t = m.language_model.proj(x)
+
+        self.assertFalse(torch.allclose(out_q, base_q))
+        self.assertFalse(torch.allclose(out_g, base_g))
+        # Text module must NEVER be touched by vis_lora hooks!
+        self.assertTrue(torch.allclose(out_t, base_t))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

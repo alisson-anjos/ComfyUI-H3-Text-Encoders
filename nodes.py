@@ -18,6 +18,7 @@ except ImportError:
 LOCAL_KEYS_DIR = Path(__file__).resolve().parent / "keys"
 _KEY_CACHE: Dict[Tuple[str, float], PlatosKey] = {}
 _LORA_CACHE: Dict[Tuple[str, float], Tuple[Dict[str, Tuple[torch.Tensor, torch.Tensor]], float]] = {}
+_VIS_LORA_CACHE: Dict[Tuple[str, float], Tuple[Dict[str, Tuple[torch.Tensor, torch.Tensor]], float]] = {}
 _VISION_CACHE: Dict[Tuple[str, float], Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
 _QWEN_TARGET_TOK: List[Any] = [None]
 _H3_TOKEN0_SINK_CACHE: List[Optional[torch.Tensor]] = [None]
@@ -192,6 +193,89 @@ def _apply_te_lora_hooks(root_module: Any, lora_pairs: Dict[str, Tuple[torch.Ten
                 matched = lora_pairs[full_name]
             else:
                 for suffix, pair in lora_pairs.items():
+                    if full_name.endswith("." + suffix):
+                        matched = pair
+                        break
+            if matched is None:
+                continue
+            a_cpu, b_cpu = matched
+
+            def _make_hook(a_t, b_t, sc):
+                def _hook(_mod, inputs, output):
+                    if not inputs or not isinstance(inputs[0], torch.Tensor) or not isinstance(output, torch.Tensor):
+                        return output
+                    x = inputs[0]
+                    a_dev = a_t.to(device=x.device, dtype=x.dtype)
+                    b_dev = b_t.to(device=x.device, dtype=x.dtype)
+                    delta = _F.linear(_F.linear(x, a_dev), b_dev) * sc
+                    return output + delta.to(dtype=output.dtype)
+                return _hook
+
+            handles.append(mod.register_forward_hook(_make_hook(a_cpu, b_cpu, scale)))
+        try:
+            yield
+        finally:
+            for h in handles:
+                h.remove()
+
+    return _ctx()
+
+
+def _load_vis_lora_pairs(path: Path) -> Tuple[Dict[str, Tuple[torch.Tensor, torch.Tensor]], float]:
+    """Load optional bundled Vision Tower LoRA (`vis_lora.<module>.lora_{A,B}`) from a `pk_lora_vision` file."""
+    resolved = str(path.resolve())
+    mtime = os.path.getmtime(resolved)
+    ck = (resolved, mtime)
+    if ck in _VIS_LORA_CACHE:
+        return _VIS_LORA_CACHE[ck]
+
+    from safetensors import safe_open
+    pairs: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+    scale = 1.0
+    with safe_open(resolved, framework="pt", device="cpu") as sf:
+        meta = dict(sf.metadata() or {})
+        if meta.get("has_vis_lora", "").lower() == "true":
+            rank = float(meta.get("vis_lora_rank", "16"))
+            alpha = float(meta.get("vis_lora_alpha", str(rank)))
+            scale = alpha / max(rank, 1.0)
+            a_map: Dict[str, torch.Tensor] = {}
+            b_map: Dict[str, torch.Tensor] = {}
+            for k in sf.keys():
+                if k.startswith("vis_lora."):
+                    body = k[len("vis_lora."):]
+                    if body.endswith(".lora_A"):
+                        a_map[body[:-7]] = sf.get_tensor(k)
+                    elif body.endswith(".lora_B"):
+                        b_map[body[:-7]] = sf.get_tensor(k)
+            for mod_name, a_t in a_map.items():
+                if mod_name in b_map:
+                    pairs[mod_name] = (a_t, b_map[mod_name])
+    for old_k in [k for k in _VIS_LORA_CACHE if k[0] == resolved]:
+        del _VIS_LORA_CACHE[old_k]
+    _VIS_LORA_CACHE[ck] = (pairs, scale)
+    return pairs, scale
+
+
+def _apply_vis_lora_hooks(root_module: Any, vis_lora_pairs: Dict[str, Tuple[torch.Tensor, torch.Tensor]], scale: float):
+    """Context manager that temporarily applies bundled Vision Tower LoRA via forward hooks (vision modules only)."""
+    from contextlib import contextmanager
+    import torch.nn.functional as _F
+
+    @contextmanager
+    def _ctx():
+        if not vis_lora_pairs or root_module is None or not hasattr(root_module, "named_modules"):
+            yield
+            return
+        vis_parts = ("visual", "vision_model", "vision_tower", "multi_modal_projector")
+        handles = []
+        for full_name, mod in root_module.named_modules():
+            if not any(vp in full_name for vp in vis_parts):
+                continue
+            matched = None
+            if full_name in vis_lora_pairs:
+                matched = vis_lora_pairs[full_name]
+            else:
+                for suffix, pair in vis_lora_pairs.items():
                     if full_name.endswith("." + suffix):
                         matched = pair
                         break
@@ -657,6 +741,7 @@ class PlatosKeyPatchCLIP:
         key_path = resolve_key_path(key_file, key_path_override)
         key = get_cached_key(key_path)
         te_lora_pairs, te_lora_scale = _load_te_lora_pairs(key_path)
+        vis_lora_pairs, vis_lora_scale = _load_vis_lora_pairs(key_path)
         vision_proj = _load_vision_proj(key_path)
         s_val = float(strength)
         p_val = bool(apply_to_pooled)
@@ -972,7 +1057,8 @@ class PlatosKeyPatchCLIP:
                 in_proj[0] = True
                 try:
                     csm = getattr(patched, "cond_stage_model", None)
-                    with _override_extraction(), _apply_te_lora_hooks(csm, te_lora_pairs, te_lora_scale), _capture_vision_embeds_info(csm):
+                    vl_pairs = vis_lora_pairs if last_vision_active[0] else {}
+                    with _override_extraction(), _apply_te_lora_hooks(csm, te_lora_pairs, te_lora_scale), _apply_vis_lora_hooks(csm, vl_pairs, vis_lora_scale), _capture_vision_embeds_info(csm):
                         cond = orig_sched(*args, **kwargs)
                     cond = _strip_bos_cond(cond)
                     if last_vision_active[0] and vision_proj is not None and captured_embeds_info[0]:
@@ -1072,6 +1158,9 @@ class _HFPlatosKeyCLIP:
         te_lora_pairs: Optional[Dict[str, Tuple[torch.Tensor, torch.Tensor]]] = None,
         te_lora_scale: float = 1.0,
         inject_token0_sink: bool = True,
+        vision_proj: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        vis_lora_pairs: Optional[Dict[str, Tuple[torch.Tensor, torch.Tensor]]] = None,
+        vis_lora_scale: float = 1.0,
     ):
         self.model_id = model_id
         self.key = key
@@ -1082,7 +1171,11 @@ class _HFPlatosKeyCLIP:
         self.te_lora_pairs = te_lora_pairs or {}
         self.te_lora_scale = float(te_lora_scale)
         self.inject_token0_sink = bool(inject_token0_sink)
+        self.vision_proj = vision_proj
+        self.vis_lora_pairs = vis_lora_pairs or {}
+        self.vis_lora_scale = float(vis_lora_scale)
         self._tok = None
+        self._proc = None
         self._model = None
         self._backbone = None
 
@@ -1097,8 +1190,12 @@ class _HFPlatosKeyCLIP:
             te_lora_pairs=self.te_lora_pairs,
             te_lora_scale=self.te_lora_scale,
             inject_token0_sink=self.inject_token0_sink,
+            vision_proj=self.vision_proj,
+            vis_lora_pairs=self.vis_lora_pairs,
+            vis_lora_scale=self.vis_lora_scale,
         )
         c._tok = self._tok
+        c._proc = self._proc
         c._model = self._model
         c._backbone = self._backbone
         return c
@@ -1112,13 +1209,29 @@ class _HFPlatosKeyCLIP:
         self._tok = AutoTokenizer.from_pretrained(self.model_id, use_fast=True, trust_remote_code=self.trust_remote_code)
         if self._tok.pad_token_id is None:
             self._tok.pad_token = self._tok.eos_token or self._tok.unk_token
-        try:
-            m = AutoModel.from_pretrained(self.model_id, dtype=tdtype, trust_remote_code=self.trust_remote_code, low_cpu_mem_usage=True)
-        except Exception:
-            m = AutoModelForCausalLM.from_pretrained(self.model_id, dtype=tdtype, trust_remote_code=self.trust_remote_code, low_cpu_mem_usage=True)
+        m = None
+        if self.vision_proj is not None:
+            try:
+                from transformers import AutoProcessor
+                self._proc = AutoProcessor.from_pretrained(self.model_id, trust_remote_code=self.trust_remote_code)
+            except Exception:
+                self._proc = None
+            try:
+                from transformers import AutoModelForImageTextToText
+                m = AutoModelForImageTextToText.from_pretrained(
+                    self.model_id, dtype=tdtype, trust_remote_code=self.trust_remote_code, low_cpu_mem_usage=True
+                )
+            except Exception:
+                m = None
+        if m is None:
+            try:
+                m = AutoModel.from_pretrained(self.model_id, dtype=tdtype, trust_remote_code=self.trust_remote_code, low_cpu_mem_usage=True)
+            except Exception:
+                m = AutoModelForCausalLM.from_pretrained(self.model_id, dtype=tdtype, trust_remote_code=self.trust_remote_code, low_cpu_mem_usage=True)
         m.eval()
         m.requires_grad_(False)
-        for attr in ("visual", "vision_tower", "audio_tower", "multi_modal_projector", "lm_head"):
+        strip_attrs = ("audio_tower", "lm_head") if self.vision_proj is not None else ("visual", "vision_tower", "audio_tower", "multi_modal_projector", "lm_head")
+        for attr in strip_attrs:
             if hasattr(m, "model") and hasattr(m.model, attr):
                 delattr(m.model, attr)
             if hasattr(m, attr):
@@ -1135,13 +1248,133 @@ class _HFPlatosKeyCLIP:
         self._backbone = bb
 
     def tokenize(self, text: str, **kwargs):
-        return {"hf_text": str(text)}
+        return {
+            "hf_text": str(text),
+            "minimax_ref_items": kwargs.get("minimax_ref_items"),
+            "images": kwargs.get("images"),
+            "picture_label": kwargs.get("picture_label", "<Picture %d>: "),
+        }
 
     @torch.no_grad()
     def encode_from_tokens_scheduled(self, tokens, uncond_eval=None, **kwargs):
         text = tokens.get("hf_text", "") if isinstance(tokens, dict) else str(tokens)
+        ref_items_in = tokens.get("minimax_ref_items") if isinstance(tokens, dict) else None
+        images_in = tokens.get("images") if isinstance(tokens, dict) else None
+        pic_lbl = tokens.get("picture_label", "<Picture %d>: ") if isinstance(tokens, dict) else "<Picture %d>: "
         self._ensure_loaded()
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        # VLM Vision path for HuggingFace models (Gemma 4 26B-A4B, Inkling-2-Mini, Qwen 3.5 0.8B)
+        has_ref_visuals = bool(
+            (isinstance(ref_items_in, list) and any(isinstance(it, dict) and it.get("type") == "image" and it.get("data") is not None for it in ref_items_in))
+            or (isinstance(images_in, list) and any(im is not None for im in images_in))
+        )
+        if has_ref_visuals and self.vision_proj is not None and self._proc is not None and hasattr(self._backbone, "layers"):
+            from PIL import Image as _PILImage
+            import numpy as _np
+            v_arch = self.key.metadata.get("vision_arch", "").lower()
+            is_gemma4 = (v_arch == "gemma4") or ("gemma-4" in self.model_id.lower()) or ("gemma4" in self.model_id.lower())
+            is_inkling = (v_arch == "inkling2") or ("inkling" in self.model_id.lower())
+            if is_gemma4:
+                vis_marker = "<|image|>"
+            elif is_inkling:
+                vis_marker = getattr(self._proc, "image_token", "<|unused_200054|>")
+            else:
+                vis_marker = "<|vision_start|><|image_pad|><|vision_end|>"
+            vis_tpl, vis_imgs = _build_h3_vision_template(
+                ref_items=ref_items_in if isinstance(ref_items_in, list) else None,
+                images=images_in if isinstance(images_in, list) else None,
+                picture_label=pic_lbl if isinstance(pic_lbl, str) else "<Picture %d>: ",
+                vis_marker=vis_marker,
+            )
+            if vis_imgs:
+                pil_imgs = []
+                for im in vis_imgs:
+                    if isinstance(im, torch.Tensor):
+                        arr = im[0] if im.ndim == 4 else im
+                        arr_u8 = (arr.detach().float().clamp(0, 1).cpu().numpy() * 255.0).astype(_np.uint8)
+                        pil_imgs.append(_PILImage.fromarray(arr_u8).convert("RGB"))
+                    elif isinstance(im, _PILImage.Image):
+                        pil_imgs.append(im.convert("RGB"))
+                if pil_imgs:
+                    full_text = vis_tpl.format(text)
+                    self._model.to(device)
+                    try:
+                        inputs = self._proc(text=full_text, images=pil_imgs, return_tensors="pt")
+                        ids_list = inputs["input_ids"][0].tolist()
+                        layers_meta = self.key.metadata.get("donor_layers")
+                        if layers_meta:
+                            import json as _json
+                            l_raw = [int(v) for v in _json.loads(layers_meta)]
+                        else:
+                            l_raw = [int(self.key.metadata.get("donor_layer") or self.key.metadata.get("tap_layer") or -1)]
+                        n_lm = len(self._backbone.layers)
+                        norm_idx = [(li if li >= 0 else n_lm + 1 + li) for li in l_raw]
+                        cap = {}
+                        handles = []
+                        if 0 in norm_idx:
+                            handles.append(self._backbone.layers[0].register_forward_pre_hook(lambda _m, inp: cap.__setitem__(0, inp[0])))
+                        for ni in set(norm_idx):
+                            if ni > 0:
+                                def _mk(k_id):
+                                    return lambda _m, _in, out: cap.__setitem__(k_id, out[0] if isinstance(out, tuple) else out)
+                                handles.append(self._backbone.layers[ni - 1].register_forward_hook(_mk(ni)))
+                        try:
+                            inputs_gpu = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+                            run_mod = self._model.model if hasattr(self._model, "model") else self._model
+                            with _apply_te_lora_hooks(self._backbone, self.te_lora_pairs, self.te_lora_scale), _apply_vis_lora_hooks(self._model, self.vis_lora_pairs, self.vis_lora_scale):
+                                _ = run_mod(**inputs_gpu, use_cache=False)
+                            h_all = torch.cat([cap[ni][0].float().cpu() for ni in norm_idx], dim=-1)
+                        finally:
+                            for hk in handles:
+                                hk.remove()
+
+                        tok_v = getattr(self._proc, "tokenizer", self._tok)
+                        tags = torch.ones(len(ids_list), dtype=torch.long)
+                        if is_gemma4:
+                            soi = tok_v.convert_tokens_to_ids("<|image>")
+                            eoi = tok_v.convert_tokens_to_ids("<image|>")
+                            s_pos = [idx for idx, tid in enumerate(ids_list) if tid == soi]
+                            e_pos = [idx for idx, tid in enumerate(ids_list) if tid == eoi]
+                            for s, e in zip(s_pos, e_pos):
+                                tags[s : e + 1] = 0
+                            # Strip leading <bos> on Gemma 4
+                            if len(ids_list) > 1 and ids_list[0] == getattr(tok_v, "bos_token_id", 2):
+                                h_all = h_all[1:]
+                                tags = tags[1:]
+                        elif is_inkling:
+                            itok_id = tok_v.convert_tokens_to_ids(vis_marker)
+                            for idx, tid in enumerate(ids_list):
+                                if tid == itok_id:
+                                    tags[idx] = 0
+                        else:
+                            vs = tok_v.convert_tokens_to_ids("<|vision_start|>")
+                            ve = tok_v.convert_tokens_to_ids("<|vision_end|>")
+                            s_pos = [idx for idx, tid in enumerate(ids_list) if tid == vs]
+                            e_pos = [idx for idx, tid in enumerate(ids_list) if tid == ve]
+                            for s, e in zip(s_pos, e_pos):
+                                tags[s : e + 1] = 0
+
+                        h_b = h_all.unsqueeze(0)
+                        txt_mapped = apply_platos_key(h_b, self.key, strength=self.strength)
+                        vis_mask = (tags == 0)
+                        v_R, v_dm, v_tm = self.vision_proj
+                        if vis_mask.any() and h_b.shape[-1] == v_R.shape[0]:
+                            hv = h_b[:, vis_mask, :].float()
+                            vis_out = ((hv - v_dm.float()) @ v_R.float()) * self.strength + v_tm.float()
+                            txt_mapped = txt_mapped.clone()
+                            txt_mapped[:, vis_mask, :] = vis_out.to(dtype=txt_mapped.dtype)
+                        meta = {
+                            "pooled_output": torch.zeros((1, self.key.d_target), dtype=txt_mapped.dtype),
+                            "minimax_token_tags": tags.unsqueeze(0),
+                        }
+                        out_c = [[txt_mapped, meta]]
+                        return _inject_h3_token0_sink(out_c, self.key.d_target, strength=self.strength) if self.inject_token0_sink else out_c
+                    finally:
+                        if self.offload_to_cpu and device.type == "cuda":
+                            self._model.to("cpu")
+                            torch.cuda.empty_cache()
+
         self._backbone.to(device)
         try:
             use_char_ov = (self.key.metadata.get("alignment") == "char_overlap_qwen")
@@ -1380,6 +1613,8 @@ class PlatosKeyHFTextEncoderLoader:
         key_path = resolve_key_path(key_file, key_path_override)
         key = get_cached_key(key_path)
         te_lora_pairs, te_lora_scale = _load_te_lora_pairs(key_path)
+        vis_lora_pairs, vis_lora_scale = _load_vis_lora_pairs(key_path)
+        vision_proj = _load_vision_proj(key_path)
         clip = _HFPlatosKeyCLIP(
             model_id=resolved_model,
             key=key,
@@ -1389,6 +1624,9 @@ class PlatosKeyHFTextEncoderLoader:
             te_lora_pairs=te_lora_pairs,
             te_lora_scale=te_lora_scale,
             inject_token0_sink=bool(inject_token0_sink),
+            vision_proj=vision_proj,
+            vis_lora_pairs=vis_lora_pairs,
+            vis_lora_scale=vis_lora_scale,
         )
         return (clip,)
 
