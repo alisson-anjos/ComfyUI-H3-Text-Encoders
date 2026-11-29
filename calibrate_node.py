@@ -666,13 +666,14 @@ class PlatosKeyCalibrateCLIP:
                 "num_prompts": (
                     "INT",
                     {
-                        "default": 250,
+                        "default": 1000,
                         "min": 50,
                         "max": 6250,
                         "step": 50,
-                        "tooltip": "How many prompts to calibrate on. 250 is fast (about a minute). More prompts = "
-                        "slightly better key, slower run. They are split evenly across the selected languages; "
-                        "10% are held out to measure quality.",
+                        "tooltip": "How many prompts to calibrate on, split evenly across the selected languages "
+                        "(10% held out to measure quality). 1000 (default) gives a key worth using; 250 is a quick "
+                        "test that runs in ~2-3 minutes but noticeably hurts speech. Each pre-computed language has "
+                        "250 prompts, so pick at least num_prompts / 250 languages.",
                     },
                 ),
                 "languages": (
@@ -812,7 +813,7 @@ class PlatosKeyCalibrateCLIP:
     def calibrate(
         self,
         donor_clip: Any,
-        num_prompts: int = 400,
+        num_prompts: int = 1000,
         languages: str = "all (EN+ZH+PT+ES+RU+JA)",
         multi_layer: bool = True,
         alignment: str = "auto",

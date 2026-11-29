@@ -71,7 +71,7 @@ The node shows only the inputs most people need. Technical options are under the
 |---|---|---|
 | `donor_clip` | — | The encoder you want to use with H3 (`CLIPLoader`, or `Plato's Key Load Any HF Text Encoder` set to `(none - raw unpatched)`). |
 | `target_clip` | **leave empty** | Empty = use pre-computed `Qwen3-VL-32B` Layer-50 targets from [`Alissonerdx/PlatosKey-H3-Calibration-Dataset`](https://huggingface.co/datasets/Alissonerdx/PlatosKey-H3-Calibration-Dataset): no 32B download or VRAM. Connect an encoder only to calibrate against another target or to use your own prompts/images. |
-| `num_prompts` | `250` | Prompts used for calibration, split evenly across the selected languages. 10% (a fixed-seed random subset) is held out for validation. |
+| `num_prompts` | `1000` | Prompts used for calibration, split evenly across the selected languages (each pre-computed language has 250, so pick at least `num_prompts / 250` languages). 10% (a fixed-seed random subset) is held out for validation. 250 is only a quick test: on Gemma 4 E4B, going from 250 to 1500 prompts cut the speech word error rate from 38% to 23% (T2VA) and from 50% to 17% (Ref2VA). |
 | `languages` | `all (EN+ZH+PT+ES+RU+JA)` | Quick language preset. Ignored when `hf_languages` is filled. |
 | `hf_languages` | e.g. `en, pt, ref2va` | Exact codes (overrides the preset): `en,zh,es,pt,fr,de,ja,ko,ru,ar,hi,it,tr,pl,vi,th,id,nl,uk,sv,fa,he,cs,ro,ms`, `all`, plus `ref2va` for real Ref2VA instruction prompts. |
 | `vision_image_folder` | `hf:vision_refs` | Reference-image support (experimental). `hf:vision_refs` = pre-computed image set (no target needed). Empty = text-only key. A local folder (`photo.jpg + photo.txt`, or `scene_1.jpg + scene_2.jpg + scene.txt`) requires `target_clip`. |
