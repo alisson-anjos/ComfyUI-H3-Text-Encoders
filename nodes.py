@@ -1625,9 +1625,29 @@ class PlatosKeyHFTextEncoderLoader:
                         "tooltip": "Select a local model/folder from ComfyUI/models/text_encoders/ or a HuggingFace preset (hf:...).",
                     },
                 ),
-                "key_file": (["(none - raw unpatched)"] + discover_key_files(),),
-                "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
-                "dtype": (["bf16", "fp16", "fp32"], {"default": "bf16"}),
+                "key_file": (
+                    ["(none - raw unpatched)"] + discover_key_files(),
+                    {
+                        "tooltip": "Select a calibrated Plato's Key from models/clip_projections/, or '(none - raw unpatched)' to feed this raw HF model into PlatosKeyCalibrateCLIP.",
+                    },
+                ),
+                "strength": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 2.0,
+                        "step": 0.05,
+                        "tooltip": "Projection strength (1.0 = exact calibrated mapping).",
+                    },
+                ),
+                "dtype": (
+                    ["bf16", "fp16", "fp32"],
+                    {
+                        "default": "bf16",
+                        "tooltip": "Model weight precision for loading via transformers (bf16 recommended on RTX 30/40/50 series).",
+                    },
+                ),
                 "offload_to_cpu": (
                     "BOOLEAN",
                     {

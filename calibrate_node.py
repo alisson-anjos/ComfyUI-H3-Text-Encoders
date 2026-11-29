@@ -273,31 +273,62 @@ class PlatosKeyCalibrateCLIP:
     def INPUT_TYPES(cls) -> Dict[str, Any]:
         return {
             "required": {
-                "donor_clip": ("CLIP",),
-                "target_clip": ("CLIP",),
-                "num_prompts": ("INT", {"default": 400, "min": 50, "max": 2000, "step": 50}),
-                "languages": (LANGUAGE_PRESETS, {"default": "all (EN+ZH+PT+ES+RU+JA)"}),
+                "donor_clip": (
+                    "CLIP",
+                    {
+                        "tooltip": "Your donor encoder (from CLIPLoader or PlatosKeyHFTextEncoderLoader set to '(none - raw unpatched)').",
+                    },
+                ),
+                "target_clip": (
+                    "CLIP",
+                    {
+                        "tooltip": "The target encoder space to map into (e.g. MiniMax-H3 Qwen3-VL-32B). Automatically unloaded from VRAM before donor runs.",
+                    },
+                ),
+                "num_prompts": (
+                    "INT",
+                    {
+                        "default": 400,
+                        "min": 50,
+                        "max": 2000,
+                        "step": 50,
+                        "tooltip": "Number of calibration prompts (400-800 recommended; 10% held out for validation metrics and optimal Ridge lambda selection).",
+                    },
+                ),
+                "languages": (
+                    LANGUAGE_PRESETS,
+                    {
+                        "default": "all (EN+ZH+PT+ES+RU+JA)",
+                        "tooltip": "Built-in offline multilingual prompt corpus preset (multi-shot, quoted dialogue, <Picture 1> refs, and short prompts).",
+                    },
+                ),
                 "multi_layer": (
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "Extract 5 well-spaced donor layers (including layer 0) for much higher fidelity.",
+                        "tooltip": "Extract 5 well-spaced donor layers (including layer 0 lexical embeddings) for significantly higher R² and detail fidelity.",
                     },
                 ),
                 "alignment": (
                     ["auto", "1to1", "char_overlap"],
                     {
                         "default": "auto",
-                        "tooltip": "Auto detects whether donor & target share the exact same tokenizer (1:1) or need Char-Overlap A@H alignment.",
+                        "tooltip": "'auto' detects whether donor & target share the exact same tokenizer (1:1) or need cross-family Char-Overlap (A@H) alignment.",
                     },
                 ),
-                "method": (["ridge", "procrustes"], {"default": "ridge"}),
+                "method": (
+                    ["ridge", "procrustes"],
+                    {
+                        "default": "ridge",
+                        "tooltip": "'ridge' (recommended) auto-tunes regularization on the validation split; 'procrustes' fits an orthogonal rotation.",
+                    },
+                ),
                 "output_filename": (
                     "STRING",
                     {
                         "default": "auto",
                         "multiline": False,
-                        "tooltip": "Leave as 'auto' to auto-name and save directly into ComfyUI/models/clip_projections/.",
+                        "tooltip": "Leave as 'auto' to auto-name and save directly into ComfyUI/models/clip_projections/ for instant reuse in PlatosKeyPatchCLIP.",
                     },
                 ),
             },
