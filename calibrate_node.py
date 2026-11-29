@@ -687,7 +687,7 @@ class PlatosKeyCalibrateCLIP:
                 "target_clip": (
                     "CLIP",
                     {
-                        "tooltip": "Optional target encoder (e.g. MiniMax-H3 Qwen3-VL-32B). Leave UNCONNECTED to calibrate MiniMax-H3 using pre-cached 32B embeddings from zjwfufu/SMD-H3-T2VA-100K (zero 32B VRAM needed!).",
+                        "tooltip": "Optional target encoder (e.g. MiniMax-H3 Qwen3-VL-32B). Leave UNCONNECTED (recommended) to calibrate MiniMax-H3 against pre-cached Qwen3-VL-32B targets from hf_dataset_repo (default Alissonerdx/PlatosKey-H3-Calibration-Dataset) — no 32B download or VRAM needed.",
                     },
                 ),
                 "vision_image_folder": (
