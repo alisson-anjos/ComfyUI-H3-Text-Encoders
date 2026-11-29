@@ -111,7 +111,8 @@ def _resolve_precached_lang_codes(languages: str, hf_languages: str) -> List[str
         raw = hf_languages.strip().lower()
         if raw == "all":
             return list(HF_ALL_25_LANGS)
-        codes = [c.strip() for c in raw.replace(";", ",").split(",") if c.strip() in HF_ALL_25_LANGS]
+        # "ref2va" = pre-cached SMD Ref2VA instruction prompts (precached_h3_32b/text_ref2va.*)
+        codes = [c.strip() for c in raw.replace(";", ",").split(",") if c.strip() in HF_ALL_25_LANGS or c.strip() == "ref2va"]
         if codes:
             return codes
     if languages == "hf:all_25_languages (50k)":
@@ -721,7 +722,7 @@ class PlatosKeyCalibrateCLIP:
                     {
                         "default": "",
                         "multiline": False,
-                        "tooltip": "Optional comma-separated language codes to download on-demand from Alissonerdx/PlatosKey-H3-Calibration-Dataset (25 langs: en,zh,es,pt,fr,de,ja,ko,ru,ar,hi,it,tr,pl,vi,th,id,nl,uk,sv,fa,he,cs,ro,ms — or 'all').",
+                        "tooltip": "Optional comma-separated language codes to download on-demand from Alissonerdx/PlatosKey-H3-Calibration-Dataset (25 langs: en,zh,es,pt,fr,de,ja,ko,ru,ar,hi,it,tr,pl,vi,th,id,nl,uk,sv,fa,he,cs,ro,ms — or 'all'). Add 'ref2va' to include 500 pre-cached Ref2VA instruction prompts (subject_definitions / <Subject N>), e.g. 'en, pt, ref2va'.",
                     },
                 ),
                 "custom_prompts_file": (

@@ -1162,6 +1162,9 @@ class PlatosKeyPatchCLIP:
                             # Bug 1 fix: apply Forced-Seg selection ONLY to the text prompt after the vision prefix
                             if last_vis_forced_text[0] is not None:
                                 pfx_len, q_last_v = last_vis_forced_text[0]
+                                # pfx_len counts token-list entries; each image is ONE entry that expands to
+                                # e["size"] positions in the encoded sequence, so convert to sequence positions.
+                                pfx_len += sum(max(0, int(e_p.get("size", 1)) - 1) for e_p in captured_embeds_info[0] if e_p.get("type") == "image")
                                 if pfx_len < txt_mapped.shape[1] and q_last_v:
                                     text_part = txt_mapped[:, pfx_len:, :]
                                     if text_part.shape[1] > max(q_last_v):
