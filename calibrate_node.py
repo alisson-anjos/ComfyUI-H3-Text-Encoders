@@ -45,6 +45,9 @@ def _sanitize_slug(name: str) -> str:
 
 
 def _guess_clip_label(clip_obj: Any, fallback: str) -> str:
+    mid = getattr(clip_obj, "model_id", None)
+    if isinstance(mid, str) and mid:
+        return _sanitize_slug(mid.rstrip("/").split("/")[-1])
     csm = getattr(clip_obj, "cond_stage_model", None)
     if csm is not None:
         cls_name = type(csm).__name__
@@ -92,6 +95,10 @@ def _find_inner_clip_models(csm: Any) -> List[Any]:
 
 @contextmanager
 def _set_clip_layer_mode(clip_obj: Any, all_layers: bool):
+    has_hf_flag = hasattr(clip_obj, "_return_all_layers")
+    old_hf_flag = getattr(clip_obj, "_return_all_layers", False)
+    if has_hf_flag:
+        clip_obj._return_all_layers = bool(all_layers)
     csm = getattr(clip_obj, "cond_stage_model", None)
     targets = _find_inner_clip_models(csm)
     saved = []
@@ -122,6 +129,8 @@ def _set_clip_layer_mode(clip_obj: Any, all_layers: bool):
     try:
         yield
     finally:
+        if has_hf_flag:
+            clip_obj._return_all_layers = old_hf_flag
         for t, st in saved:
             for attr, val in st.items():
                 setattr(t, attr, val)
@@ -497,12 +506,18 @@ class PlatosKeyCalibrateCLIP:
         )
         print(report, flush=True)
 
-        (patched_clip,) = PlatosKeyPatchCLIP().patch(
-            clip=donor_clip,
-            key_file="(none)",
-            strength=1.0,
-            key_path_override=str(out_path),
-            apply_to_pooled=False,
-            inject_token0_sink=bool(inject_token0_sink),
-        )
+        if hasattr(donor_clip, "model_id") and hasattr(donor_clip, "clone"):
+            from .nodes import get_cached_key
+            patched_clip = donor_clip.clone()
+            patched_clip.key = get_cached_key(out_path)
+            patched_clip.inject_token0_sink = bool(inject_token0_sink)
+        else:
+            (patched_clip,) = PlatosKeyPatchCLIP().patch(
+                clip=donor_clip,
+                key_file="(none)",
+                strength=1.0,
+                key_path_override=str(out_path),
+                apply_to_pooled=False,
+                inject_token0_sink=bool(inject_token0_sink),
+            )
         return (patched_clip, report, str(out_path))

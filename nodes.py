@@ -562,7 +562,7 @@ class PlatosKeyApply:
         return {
             "required": {
                 "conditioning": ("CONDITIONING",),
-                "key_file": (discover_key_files(),),
+                "key_file": (["(none - raw unpatched)"] + discover_key_files(),),
                 "strength": (
                     "FLOAT",
                     {
@@ -626,7 +626,7 @@ class PlatosKeyCLIPTextEncode:
             "required": {
                 "clip": ("CLIP",),
                 "text": ("STRING", {"multiline": True, "dynamicPrompts": True}),
-                "key_file": (discover_key_files(),),
+                "key_file": (["(none - raw unpatched)"] + discover_key_files(),),
                 "strength": (
                     "FLOAT",
                     {
@@ -1150,7 +1150,7 @@ class _HFPlatosKeyCLIP:
     def __init__(
         self,
         model_id: str,
-        key: PlatosKey,
+        key: Optional[PlatosKey],
         strength: float = 1.0,
         dtype_str: str = "bf16",
         offload_to_cpu: bool = True,
@@ -1178,6 +1178,12 @@ class _HFPlatosKeyCLIP:
         self._proc = None
         self._model = None
         self._backbone = None
+        self._return_all_layers = False
+
+    @property
+    def tokenizer(self):
+        self._ensure_loaded()
+        return self._tok
 
     def clone(self):
         c = _HFPlatosKeyCLIP(
@@ -1377,6 +1383,24 @@ class _HFPlatosKeyCLIP:
 
         self._backbone.to(device)
         try:
+            # Raw unpatched mode (`key is None`) — used by `PlatosKeyCalibrateCLIP` to calibrate ANY HF LLM/VLM!
+            if self.key is None:
+                enc = self._tok([text], return_tensors="pt", truncation=True, max_length=512, return_special_tokens_mask=True)
+                spec = enc.pop("special_tokens_mask")[0].bool()
+                ids = enc["input_ids"].to(device)
+                mask = enc["attention_mask"].to(device)
+                out = self._backbone(input_ids=ids, attention_mask=mask, output_hidden_states=True, use_cache=False)
+                all_hs = out.hidden_states
+                valid = mask[0].bool().cpu() & (~spec)
+                if not valid.any():
+                    valid = mask[0].bool().cpu()
+                if self._return_all_layers:
+                    # [1, L, T, D] matching ComfyUI `layer="all"` format
+                    h_stack = torch.stack([hs[0].float().cpu()[valid] for hs in all_hs], dim=0).unsqueeze(0)
+                    return [[h_stack, {}]]
+                h_last = all_hs[-1][0].float().cpu()[valid].unsqueeze(0)
+                return [[h_last, {}]]
+
             use_char_ov = (self.key.metadata.get("alignment") == "char_overlap_qwen")
             use_forced_seg = (self.key.metadata.get("alignment") == "forced_qwen_seg")
             if use_forced_seg:
@@ -1562,7 +1586,7 @@ class PlatosKeyHFTextEncoderLoader:
                         "tooltip": "Select a model/folder from ComfyUI/models/text_encoders/ or an auto-download HuggingFace preset (hf:...).",
                     },
                 ),
-                "key_file": (discover_key_files(),),
+                "key_file": (["(none - raw unpatched)"] + discover_key_files(),),
                 "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
                 "dtype": (["bf16", "fp16", "fp32"], {"default": "bf16"}),
                 "offload_to_cpu": (
@@ -1610,11 +1634,18 @@ class PlatosKeyHFTextEncoderLoader:
         inject_token0_sink: bool = True,
     ) -> Tuple[Any]:
         resolved_model = resolve_hf_text_encoder(text_encoder, hf_repo_id_override)
-        key_path = resolve_key_path(key_file, key_path_override)
-        key = get_cached_key(key_path)
-        te_lora_pairs, te_lora_scale = _load_te_lora_pairs(key_path)
-        vis_lora_pairs, vis_lora_scale = _load_vis_lora_pairs(key_path)
-        vision_proj = _load_vision_proj(key_path)
+        is_raw = (key_file == "(none - raw unpatched)") and not (key_path_override and key_path_override.strip())
+        if is_raw:
+            key = None
+            te_lora_pairs, te_lora_scale = {}, 1.0
+            vis_lora_pairs, vis_lora_scale = {}, 1.0
+            vision_proj = None
+        else:
+            key_path = resolve_key_path(key_file, key_path_override)
+            key = get_cached_key(key_path)
+            te_lora_pairs, te_lora_scale = _load_te_lora_pairs(key_path)
+            vis_lora_pairs, vis_lora_scale = _load_vis_lora_pairs(key_path)
+            vision_proj = _load_vision_proj(key_path)
         clip = _HFPlatosKeyCLIP(
             model_id=resolved_model,
             key=key,
