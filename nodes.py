@@ -1659,8 +1659,8 @@ def discover_hf_text_encoders() -> List[str]:
                 if item.name.startswith("."):
                     continue
                 if item.is_dir():
-                    # Direct HF folder (has config.json or safetensors)
-                    if (item / "config.json").is_file() or any(item.glob("*.safetensors")):
+                    # HF model folder (transformers needs config.json)
+                    if (item / "config.json").is_file():
                         rel = item.name
                         if rel not in seen:
                             seen.add(rel)
@@ -1668,7 +1668,7 @@ def discover_hf_text_encoders() -> List[str]:
                     else:
                         # One level deeper (e.g. google/gemma-4-31B-it or thinkingmachines/Inkling-2-Mini)
                         for sub in sorted(item.iterdir()):
-                            if sub.is_dir() and ((sub / "config.json").is_file() or any(sub.glob("*.safetensors"))):
+                            if sub.is_dir() and (sub / "config.json").is_file():
                                 rel = f"{item.name}/{sub.name}"
                                 if rel not in seen:
                                     seen.add(rel)
@@ -1843,10 +1843,11 @@ class PlatosKeyHFTextEncoderLoader:
             resolved_model = resolve_hf_text_encoder(text_encoder, "")
             if text_encoder.strip().startswith("hf:"):
                 resolved_model = _validate_and_download_hf_repo(resolved_model)
-            elif Path(resolved_model).is_file():
+            elif Path(resolved_model).exists() and not (Path(resolved_model) / "config.json").is_file():
                 raise ValueError(
-                    f"[Plato's Key] '{text_encoder}' is a single-file ComfyUI text encoder, which this HuggingFace loader "
-                    "cannot read. Load it with the regular CLIPLoader node and connect it to 'Plato's Key Patch CLIP' instead."
+                    f"[Plato's Key] '{text_encoder}' is not a HuggingFace model folder (no config.json), so this loader "
+                    "cannot read it. For single-file ComfyUI text encoders use the regular CLIPLoader node and connect "
+                    "it to 'Plato's Key Patch CLIP' instead."
                 )
         is_raw = (key_file == "(none - raw unpatched)") and not (key_path_override and key_path_override.strip())
         if is_raw:
