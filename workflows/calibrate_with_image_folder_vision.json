@@ -107,7 +107,7 @@
         "auto",
         "ridge",
         "auto",
-        "input (root)",
+        "input",
         80,
         "",
         true
@@ -157,7 +157,7 @@
       "title": "How to Use — Calibrate BOTH Text + Vision (W_vision) from an Image Folder",
       "properties": {},
       "widgets_values": [
-        "1. Put 16 to 300 diverse images (.jpg / .png / .webp) inside ComfyUI/input/ (or a subfolder like ComfyUI/input/my_vision_refs/).\n2. Select that folder in the 'vision_image_folder' dropdown on PlatosKeyCalibrateCLIP (no manual paths needed!).\n3. Press Queue Prompt! The node calibrates W_text on 400 multilingual prompts AND W_vision (with <0.5% sink filtering + Qwen/Gemma4 grid alignment) on your images, saving BOTH into ONE .safetensors key in ComfyUI/models/clip_projections/.\n4. Supports both Qwen VLMs (1:1 32px grid) and Gemma 4 VLMs (2D bilinear spatial alignment)!"
+        "1. Set 'vision_image_folder' to ANY folder path on your PC (e.g. D:\\datasets\\my_refs or /home/user/refs) OR a subfolder inside ComfyUI/input/ (e.g. 'input' or 'my_refs').\n2. Supported folder formats (all work automatically, even mixed in the same folder!):\n   • 1:1 Paired Captions:   photo01.jpg + photo01.txt  (prompt describing <Picture 1>)\n   • Multi-Ref Captions:    scene_1.jpg + scene_2.jpg + scene.txt  (prompt using <Picture 1>, <Picture 2>, ... up to 9 refs!)\n   • Images Only (no .txt): photo01.jpg, photo02.png  (auto-rotates diverse multilingual <Picture 1> prompts)\n3. Press Queue Prompt! Calibrates BOTH W_text + W_vision (Qwen 1:1 32px or Gemma 4 2D bilinear) into 1 single .safetensors key in ComfyUI/models/clip_projections/."
       ],
       "color": "#322",
       "bgcolor": "#533"

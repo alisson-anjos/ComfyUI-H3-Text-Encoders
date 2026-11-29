@@ -281,6 +281,34 @@ class TestPlatosKey(unittest.TestCase):
             self.assertEqual(len(set(ps)), 60)
         self.assertIn("PlatosKeyCalibrateCLIP", nodes_mod.NODE_CLASS_MAPPINGS)
 
+    def test_vision_folder_paired_and_multiref_loader(self) -> None:
+        from PIL import Image
+        import importlib
+        cal_mod = importlib.import_module("ComfyUI-H3-Text-Encoders.calibrate_node")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            img = Image.new("RGB", (64, 64), color=(120, 80, 200))
+            # Multi-ref: scene_1.png + scene_2.png + scene.txt
+            img.save(d / "scene_1.png")
+            img.save(d / "scene_2.png")
+            (d / "scene.txt").write_text("<Picture 1> talks to <Picture 2>.", encoding="utf-8")
+            # 1:1 paired: solo.png + solo.txt (without <Picture 1> -> auto-prefixed)
+            img.save(d / "solo.png")
+            (d / "solo.txt").write_text("Warm cinematic portrait.", encoding="utf-8")
+            # Image-only fallback
+            img.save(d / "raw.png")
+
+            samples, n_paired, n_total = cal_mod._load_vision_samples(d, max_images=16)
+            self.assertEqual(n_total, 4)
+            self.assertEqual(n_paired, 3)
+            self.assertEqual(len(samples), 3)
+            multi = [s for s in samples if len(s["tensors"]) == 2]
+            self.assertEqual(len(multi), 1)
+            self.assertIn("<Picture 2>", multi[0]["prompt"])
+            solo = [s for s in samples if "Warm cinematic portrait." in s["prompt"]]
+            self.assertEqual(len(solo), 1)
+            self.assertIn("<Picture 1>", solo[0]["prompt"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

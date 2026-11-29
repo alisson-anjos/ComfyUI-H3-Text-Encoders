@@ -42,9 +42,18 @@ You can calibrate a drop-in **Plato's Key (`.safetensors`)** — including optio
 
 If both your donor and target are VLMs (e.g. Qwen 3.5 / 3.8 or Gemma 4 → MiniMax-H3 `Qwen3-VL-32B`):
 
-1. Place **16–300 diverse images** (`.jpg`, `.png`, `.webp`) inside `ComfyUI/input/` or a subfolder such as `ComfyUI/input/my_vision_refs/`.
-2. On **`Plato's Key Calibrate Any CLIP (Auto)`**, select that folder in the **`vision_image_folder`** dropdown (no manual paths needed!) and set **`max_vision_images`** (default `80`).
-3. Run once — the node calibrates **`W_text`** on the multilingual prompt corpus **and** **`W_vision`** on your image folder (automatically filtering `<0.5%` vision sinks `rms < 40.0` and handling both Qwen 1:1 32 px grids and Gemma 4 2D bilinear spatial alignment), bundling both into **1 single `.safetensors` key**!
+1. Point **`vision_image_folder`** to **any folder path on your PC** (e.g. `D:\datasets\my_refs` or `/home/user/refs`) **or** a subfolder inside `ComfyUI/input/` (e.g. `input` or `my_vision_refs`), and set **`max_vision_images`** (default `80`).
+2. **Three folder layouts are supported automatically** (and can even be mixed in the same folder):
+   ```text
+   my_vision_refs/
+   ├── photo_01.jpg          # 1:1 paired caption (standard Kohya / ComfyUI format)
+   ├── photo_01.txt          # "Close-up portrait of <Picture 1> in warm studio light."
+   ├── scene_a_1.jpg         # Multi-reference group (up to 9 refs per .txt!)
+   ├── scene_a_2.jpg
+   ├── scene_a.txt           # "<Picture 1> meets <Picture 2> inside a sunlit gallery."
+   └── standalone_03.png     # Image only (auto-rotates diverse multilingual <Picture 1> prompts)
+   ```
+3. Run once — the node calibrates **`W_text`** on the multilingual prompt corpus **and** **`W_vision`** on your images + paired captions (filtering `<0.5%` vision sinks `rms < 40.0` and handling both Qwen 1:1 32 px grids and Gemma 4 2D bilinear spatial alignment), bundling both into **1 single `.safetensors` key**!
 
 ---
 
@@ -58,7 +67,7 @@ If both your donor and target are VLMs (e.g. Qwen 3.5 / 3.8 or Gemma 4 → MiniM
 | `alignment` | `auto` | Automatically detects whether donor & target share the same tokenizer (`1:1`) or differ (`Char-Overlap A@H` resampling). |
 | `method` | `ridge` | Closed-form Ridge regression with automatic lambda sweep on a held-out 10% validation split (recommended over orthogonal `procrustes` for cross-dim mapping). |
 | `output_filename` | `auto` | Auto-names the key (e.g. `pk_ridge_1to1_qwen35_9b_to_qwen3vl_32b_all_400p.safetensors`) and saves straight into `ComfyUI/models/clip_projections/`. |
-| `vision_image_folder` | `none (text-only)` or subfolder | Optional dropdown of `ComfyUI/input/` folders: when set (≥ 8 images), also calibrates & bundles `W_vision` into the same `.safetensors` key. |
+| `vision_image_folder` | `""` *(empty)* or folder path | Optional folder path (e.g. `D:\datasets\my_refs` or a subfolder of `ComfyUI/input/`): when set (≥ 8 images), also calibrates & bundles `W_vision` into the same `.safetensors` key. Supports `photo.jpg + photo.txt`, multi-ref `scene_1.jpg + scene_2.jpg + scene.txt`, or image-only fallback. |
 | `max_vision_images` | `80` | Maximum number of images (`16`–`300`) sampled from `vision_image_folder` for `W_vision` calibration. |
 | `custom_prompts` | *(optional)* | Paste domain-specific prompts (one per line — anime, product ads, specific languages, character dialogue) to blend into the calibration set. |
 | `inject_token0_sink` | `True` | Restores MiniMax-H3's 20 KB Token-0 Attention Sink on 5,120-dim targets to prevent clipped opening words in generated audio. |

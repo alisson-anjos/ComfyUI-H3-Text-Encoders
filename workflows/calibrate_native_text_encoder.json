@@ -107,7 +107,7 @@
         "auto",
         "ridge",
         "auto",
-        "none (text-only)",
+        "",
         80,
         "",
         true
