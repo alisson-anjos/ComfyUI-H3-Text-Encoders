@@ -25,7 +25,7 @@
       },
       "widgets_values": [
         "qwen3.5_0.8b_bf16.safetensors",
-        "minimax_h3",
+        "minimax",
         "default"
       ]
     },

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from .platos_key_core import PlatosKey, apply_platos_key, load_platos_key
 
@@ -458,7 +459,8 @@ def _extract_donor_offsets(tok_obj: Any, text: str) -> Optional[List[Tuple[int, 
         # Fast HuggingFace tokenizer
         try:
             enc = inner(text, return_offsets_mapping=True, add_special_tokens=False)
-            if isinstance(enc, dict) and "offset_mapping" in enc and enc["offset_mapping"]:
+            # BatchEncoding (transformers 5 fast tokenizers, e.g. Qwen 3.5) is a Mapping, not a dict
+            if "offset_mapping" in enc and enc["offset_mapping"]:
                 return [(int(s), int(e)) for s, e in enc["offset_mapping"]]
         except Exception:
             pass
