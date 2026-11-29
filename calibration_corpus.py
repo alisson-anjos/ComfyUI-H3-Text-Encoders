@@ -11,8 +11,16 @@ from __future__ import annotations
 import random
 from typing import List
 
+HF_CALIBRATION_DATASET = "Alissonerdx/PlatosKey-Calibration-Dataset"
+HF_ALL_25_LANGS = [
+    "en", "zh", "es", "pt", "fr", "de", "ja", "ko", "ru", "ar",
+    "hi", "it", "tr", "pl", "vi", "th", "id", "nl", "uk", "sv",
+    "fa", "he", "cs", "ro", "ms",
+]
+
 LANGUAGE_PRESETS = [
     "all (EN+ZH+PT+ES+RU+JA)",
+    "hf:all_25_languages (50k)",
     "en_zh (English + Chinese)",
     "en_only",
     "zh_only",
@@ -20,6 +28,7 @@ LANGUAGE_PRESETS = [
     "es_en (Spanish + English)",
     "ru_en (Russian + English)",
     "ja_en (Japanese + English)",
+    "custom_only",
 ]
 
 _PRESET_MAP = {
@@ -307,24 +316,134 @@ _BANK = {
 }
 
 
+def _load_prompts_from_file(path_str: str) -> List[str]:
+    """Load prompts from a .txt (one per line), .jsonl ('prompt'/'text' key), or folder of .txt files."""
+    import json
+    from pathlib import Path
+
+    raw = (path_str or "").strip().strip('"').strip("'")
+    if not raw:
+        return []
+    p = Path(raw).expanduser()
+    if not p.exists():
+        return []
+    out: List[str] = []
+    if p.is_dir():
+        for tp in sorted(p.glob("*.txt")):
+            try:
+                t = " ".join(tp.read_text(encoding="utf-8", errors="ignore").split())
+                if t:
+                    out.append(t)
+            except Exception:
+                continue
+    elif p.suffix.lower() == ".jsonl":
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                t = rec.get("prompt") or rec.get("text") or rec.get("caption") or ""
+                if isinstance(t, str) and t.strip():
+                    out.append(" ".join(t.split()))
+            except Exception:
+                continue
+    else:
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def _fetch_hf_language_prompts(lang_codes: List[str]) -> List[str]:
+    """Download per-language .txt files (~300 KB each) on demand from HF_CALIBRATION_DATASET."""
+    from huggingface_hub import hf_hub_download
+
+    valid_codes = [c.strip().lower() for c in lang_codes if c.strip().lower() in HF_ALL_25_LANGS]
+    if not valid_codes:
+        return []
+    per_lang: List[List[str]] = []
+    for code in valid_codes:
+        try:
+            fp = hf_hub_download(
+                repo_id=HF_CALIBRATION_DATASET,
+                filename=f"text_multilingual/prompts_{code}.txt",
+                repo_type="dataset",
+            )
+            with open(fp, encoding="utf-8", errors="ignore") as f:
+                lines = [ln.strip() for ln in f if ln.strip()]
+            if lines:
+                per_lang.append(lines)
+        except Exception as e:
+            print(f"[Plato's Key] Could not fetch HF prompts for '{code}': {e}", flush=True)
+    if not per_lang:
+        return []
+    # Interleave evenly across requested languages
+    out: List[str] = []
+    max_len = max(len(lst) for lst in per_lang)
+    for i in range(max_len):
+        for lst in per_lang:
+            if i < len(lst):
+                out.append(lst[i])
+    return out
+
+
 def build_calibration_prompts(
     num_prompts: int = 400,
     language_preset: str = "all (EN+ZH+PT+ES+RU+JA)",
     custom_prompts: str = "",
     seed: int = 42,
+    hf_languages: str = "",
+    custom_prompts_file: str = "",
 ) -> List[str]:
     """Return `num_prompts` diverse multilingual calibration prompts (deterministic by seed)."""
     rng = random.Random(seed)
-    langs = _PRESET_MAP.get(language_preset, ["en", "zh", "pt", "es", "ru", "ja"])
     prompts: List[str] = []
 
-    # 1. Include any user-supplied custom prompts first
+    # 1. Include user-supplied custom prompts (inline + optional file/folder)
     if custom_prompts and custom_prompts.strip():
         for line in custom_prompts.splitlines():
             s = line.strip()
             if s:
                 prompts.append(s)
+    if custom_prompts_file and custom_prompts_file.strip():
+        prompts.extend(_load_prompts_from_file(custom_prompts_file))
 
+    if language_preset == "custom_only":
+        seen_c = set()
+        dedup = [p for p in prompts if not (p in seen_c or seen_c.add(p))]
+        if dedup:
+            return dedup[:num_prompts]
+        # Fallback if user selected custom_only without supplying any custom prompts
+        language_preset = "all (EN+ZH+PT+ES+RU+JA)"
+
+    # 2. Optional on-demand HF 25-language corpus (`hf_languages` or `hf:all_25_languages (50k)`)
+    hf_codes: List[str] = []
+    if hf_languages and hf_languages.strip():
+        raw_c = hf_languages.strip().lower()
+        if raw_c == "all":
+            hf_codes = list(HF_ALL_25_LANGS)
+        else:
+            hf_codes = [c.strip() for c in raw_c.replace(";", ",").split(",") if c.strip()]
+    elif language_preset == "hf:all_25_languages (50k)":
+        hf_codes = list(HF_ALL_25_LANGS)
+
+    if hf_codes:
+        hf_pool = _fetch_hf_language_prompts(hf_codes)
+        if hf_pool:
+            rng.shuffle(hf_pool)
+            seen_h = set(prompts)
+            for p in hf_pool:
+                if len(prompts) >= num_prompts:
+                    break
+                if p not in seen_h:
+                    seen_h.add(p)
+                    prompts.append(p)
+            if len(prompts) >= num_prompts:
+                return prompts[:num_prompts]
+
+    langs = _PRESET_MAP.get(language_preset, ["en", "zh", "pt", "es", "ru", "ja"])
     seen = set(prompts)
     # 2. Generate balanced multi-shot, dialogue, and descriptive prompts across chosen languages
     idx = 0

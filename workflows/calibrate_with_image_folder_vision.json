@@ -107,8 +107,10 @@
         "auto",
         "ridge",
         "auto",
-        "input",
+        "hf:vision_refs",
         80,
+        "",
+        "",
         "",
         true
       ]
