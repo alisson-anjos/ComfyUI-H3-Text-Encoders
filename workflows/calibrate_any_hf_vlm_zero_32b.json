@@ -1,0 +1,122 @@
+{
+  "last_node_id": 3,
+  "last_link_id": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "PlatosKeyHFTextEncoderLoader",
+      "pos": [60, 120],
+      "size": [380, 220],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "links": [1],
+          "slot_index": 0
+        }
+      ],
+      "title": "1. Download & Load ANY HuggingFace VLM/LLM (Raw)",
+      "properties": {
+        "Node name for S&R": "PlatosKeyHFTextEncoderLoader"
+      },
+      "widgets_values": [
+        "hf:Qwen/Qwen3.5-0.8B",
+        "(none - raw unpatched)",
+        1.0,
+        "bf16",
+        true,
+        "Qwen/Qwen3.5-4B",
+        true
+      ]
+    },
+    {
+      "id": 2,
+      "type": "PlatosKeyCalibrateCLIP",
+      "pos": [500, 100],
+      "size": [440, 580],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "donor_clip",
+          "type": "CLIP",
+          "link": 1
+        },
+        {
+          "name": "target_clip",
+          "type": "CLIP",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "patched_clip",
+          "type": "CLIP",
+          "links": null,
+          "slot_index": 0
+        },
+        {
+          "name": "metrics_report",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 1
+        },
+        {
+          "name": "key_path",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 2
+        }
+      ],
+      "title": "Plato's Key Calibrate ANY HF Model (Zero-32B Pre-Cached)",
+      "properties": {
+        "Node name for S&R": "PlatosKeyCalibrateCLIP"
+      },
+      "widgets_values": [
+        250,
+        "all (EN+ZH+PT+ES+RU+JA)",
+        true,
+        "auto",
+        "ridge",
+        "auto",
+        "hf:vision_refs",
+        80,
+        "Alissonerdx/PlatosKey-H3-Calibration-Dataset",
+        "",
+        "",
+        "",
+        true
+      ]
+    },
+    {
+      "id": 3,
+      "type": "Note",
+      "pos": [60, 380],
+      "size": [380, 300],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Recommended: Pre-Cached Mode (No Qwen3-VL-32B Required!)",
+      "properties": {},
+      "widgets_values": [
+        "1. Type ANY HuggingFace LLM/VLM repo ID into 'hf_download_repo' in Node 1 (e.g. 'Qwen/Qwen3.5-4B', 'google/gemma-4-E4B-it', 'mistralai/Mistral-7B-Instruct-v0.3').\n2. Keep 'target_clip' UNCONNECTED! Using pre-cached Qwen3-VL-32B Layer-50 targets from Alissonerdx/PlatosKey-H3-Calibration-Dataset is faster and much lighter because you NEVER need to download or run the 32B model (works on 8-12 GB VRAM!).\n3. Pick any of the 25 languages via 'hf_languages' (e.g. 'en, pt, ko') and keep 'vision_image_folder = hf:vision_refs' to calibrate BOTH Text + W_vision.\n4. Click '⚡ Generate Plato's Key' inside Node 2 — saved automatically to ComfyUI/models/clip_projections/!"
+      ],
+      "color": "#223",
+      "bgcolor": "#335"
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "CLIP"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

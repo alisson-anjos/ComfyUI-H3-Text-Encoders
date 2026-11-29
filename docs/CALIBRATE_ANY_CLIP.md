@@ -6,8 +6,9 @@ You can calibrate a drop-in **Plato's Key (`.safetensors`)** — including optio
 
 | Workflow | Use Case |
 |---|---|
-| [`workflows/calibrate_zero_32b_one_click.json`](../workflows/calibrate_zero_32b_one_click.json) | **Zero-32B One-Click (8 GB VRAM!):** Connect ONLY your donor CLIP (`target_clip` unconnected) and click **`⚡ Generate Plato's Key`** — uses pre-cached 32B targets (25 languages + 250 vision scenes) from [`Alissonerdx/PlatosKey-H3-Calibration-Dataset`](https://huggingface.co/datasets/Alissonerdx/PlatosKey-H3-Calibration-Dataset)! |
-| [`workflows/calibrate_native_text_encoder.json`](../workflows/calibrate_native_text_encoder.json) | Load a donor encoder from `ComfyUI/models/text_encoders/` (`CLIPLoader`) → calibrate against `MiniMax-H3 32B` (or any target CLIP). |
+| [`workflows/calibrate_zero_32b_one_click.json`](../workflows/calibrate_zero_32b_one_click.json) | **Recommended — Zero-32B One-Click (8 GB VRAM!):** Load ANY local donor CLIP (`target_clip` unconnected) and click **`⚡ Generate Plato's Key`** — uses pre-cached 32B targets (25 languages + 250 vision scenes) from [`Alissonerdx/PlatosKey-H3-Calibration-Dataset`](https://huggingface.co/datasets/Alissonerdx/PlatosKey-H3-Calibration-Dataset) so you never need to load `Qwen3-VL-32B`! |
+| [`workflows/calibrate_any_hf_vlm_zero_32b.json`](../workflows/calibrate_any_hf_vlm_zero_32b.json) | **Recommended — Download ANY HuggingFace VLM/LLM + Zero-32B:** Auto-validate & download any HF model (`hf_download_repo`) and calibrate Text + `W_vision` against pre-cached 32B targets with **zero 32B VRAM**! |
+| [`workflows/calibrate_native_text_encoder.json`](../workflows/calibrate_native_text_encoder.json) | Load a donor encoder + live `target_clip` from `ComfyUI/models/text_encoders/` (`CLIPLoader`) — useful when calibrating for non-H3 targets (Qwen-Image, LTX-2, etc.). |
 | [`workflows/calibrate_hf_download_vlm.json`](../workflows/calibrate_hf_download_vlm.json) | Auto-validate & download **any** HuggingFace VLM/LLM (`hf_download_repo`) → calibrate directly in ComfyUI. |
 | [`workflows/calibrate_with_image_folder_vision.json`](../workflows/calibrate_with_image_folder_vision.json) | Pick an image folder from `ComfyUI/input/` (`vision_image_folder` dropdown) → calibrate **both Text (`W_text`) + VLM Vision (`W_vision`)** into 1 `.safetensors` key! |
 
