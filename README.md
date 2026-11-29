@@ -72,10 +72,12 @@ ComfyUI/models/
     ├── minimax_h3_32b_pk_ridge_qwen3.5_9b.safetensors
     └── minimax_h3_32b_pk_lora_gemma4_e4b.safetensors
 ```
+Create `clip_projections/` if it does not exist, then press `R` in ComfyUI (or restart) to refresh the key list. Shared model folders also work: keys are found in a `clip_projections/` next to any `text_encoders/`, `diffusion_models/`, `checkpoints/` or `loras/` folder registered in ComfyUI (ComfyUI Desktop, `extra_model_paths.yaml` on another drive), or in any path you list under a `clip_projections:` entry in `extra_model_paths.yaml`.
 
 3. **Wire in ComfyUI (`strength = 1.00`, `apply_to_pooled = False`):**
    - **Native ComfyUI encoders:** `Load CLIP` → **`Plato's Key Patch CLIP (H3 Plug & Play)`** → `MiniMax H3 Reference to Video` / `MiniMax H3 Image to Video`.
    - **Any HuggingFace model:** **`Plato's Key Load Any HF Text Encoder (H3)`** (`offload_to_cpu = True`) → `MiniMax H3 Reference to Video` / `MiniMax H3 Image to Video`.
+   - Single-file `.safetensors` encoders in `text_encoders/` (e.g. `qwen3.5_9b_int8_convrot.safetensors`, `gemma4_e4b_it_fp8_scaled.safetensors`) always use `Load CLIP` + `Plato's Key Patch CLIP`; the HF loader only reads HuggingFace model folders or `hf:` repos.
    - **Calibrate ANY CLIP on your own machine (`v0.5.0+`):** Load any `donor_clip` + `target_clip` → **`Plato's Key Calibrate Any CLIP (Auto)`** (built-in offline multilingual corpus across EN/ZH/PT/ES/RU/JA + custom prompts, auto multi-layer, auto `1:1` vs `Char-Overlap` detection, sequential VRAM offload, auto-saves to `models/clip_projections/`, outputs live `patched_clip` + `metrics_report` + `key_path`).
 
 ---

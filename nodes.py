@@ -501,14 +501,24 @@ def _resample_char_overlap_cond(
     return out
 
 
+if folder_paths is not None:
+    # Registered so `clip_projections:` entries in extra_model_paths.yaml are honored.
+    folder_paths.add_model_folder_path("clip_projections", os.path.join(folder_paths.models_dir, "clip_projections"), is_default=True)
+
+
 def _get_search_dirs() -> List[Path]:
     dirs: List[Path] = []
     if folder_paths is not None:
-        try:
-            dirs.append(Path(folder_paths.models_dir) / "clip_projections")
-            dirs.append(Path(folder_paths.models_dir) / "platos_key")
-        except Exception:
-            pass
+        cands = [Path(p) for p in folder_paths.get_folder_paths("clip_projections")]
+        # Shared model folders (ComfyUI Desktop, extra_model_paths base_path on another drive):
+        # also look for a clip_projections/ next to them.
+        for cat in ("text_encoders", "diffusion_models", "checkpoints", "loras"):
+            if cat in folder_paths.folder_names_and_paths:
+                cands += [Path(p).parent / "clip_projections" for p in folder_paths.get_folder_paths(cat)]
+        cands.append(Path(folder_paths.models_dir) / "platos_key")
+        for d in cands:
+            if d not in dirs:
+                dirs.append(d)
     dirs.append(LOCAL_KEYS_DIR)
     return dirs
 
@@ -1637,7 +1647,10 @@ def _text_encoder_roots() -> List[Path]:
 
 
 def discover_hf_text_encoders() -> List[str]:
-    """Return every folder & model file inside ComfyUI's text_encoders directories + HF presets."""
+    """Return HF-format model folders inside ComfyUI's text_encoders directories + HF presets.
+
+    Single-file ComfyUI encoders (e.g. qwen3.5_9b_int8_convrot.safetensors) are not listed: transformers
+    cannot load them. Those go through CLIPLoader + Plato's Key Patch CLIP."""
     found: List[str] = []
     seen = set()
     for root in _text_encoder_roots():
@@ -1660,16 +1673,7 @@ def discover_hf_text_encoders() -> List[str]:
                                 if rel not in seen:
                                     seen.add(rel)
                                     found.append(rel)
-                            elif sub.is_file() and sub.suffix.lower() in (".safetensors", ".bin", ".pt"):
-                                rel = f"{item.name}/{sub.name}"
-                                if rel not in seen:
-                                    seen.add(rel)
-                                    found.append(rel)
-                elif item.is_file() and item.suffix.lower() in (".safetensors", ".bin", ".pt"):
-                    rel = item.name
-                    if rel not in seen:
-                        seen.add(rel)
-                        found.append(rel)
+
         except Exception:
             pass
     for preset in _HF_PRESETS:
@@ -1839,6 +1843,11 @@ class PlatosKeyHFTextEncoderLoader:
             resolved_model = resolve_hf_text_encoder(text_encoder, "")
             if text_encoder.strip().startswith("hf:"):
                 resolved_model = _validate_and_download_hf_repo(resolved_model)
+            elif Path(resolved_model).is_file():
+                raise ValueError(
+                    f"[Plato's Key] '{text_encoder}' is a single-file ComfyUI text encoder, which this HuggingFace loader "
+                    "cannot read. Load it with the regular CLIPLoader node and connect it to 'Plato's Key Patch CLIP' instead."
+                )
         is_raw = (key_file == "(none - raw unpatched)") and not (key_path_override and key_path_override.strip())
         if is_raw:
             key = None
