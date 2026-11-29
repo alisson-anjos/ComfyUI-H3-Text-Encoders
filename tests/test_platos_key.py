@@ -309,6 +309,31 @@ class TestPlatosKey(unittest.TestCase):
             self.assertEqual(len(solo), 1)
             self.assertIn("<Picture 1>", solo[0]["prompt"])
 
+    def test_hf_loader_raw_mode_builds_clip(self) -> None:
+        # '(none - raw unpatched)' feeds PlatosKeyCalibrateCLIP; it must not touch key-only state.
+        orig_dl, orig_clip = nodes_mod._validate_and_download_hf_repo, nodes_mod._HFPlatosKeyCLIP
+        nodes_mod._validate_and_download_hf_repo = lambda repo: repo
+        nodes_mod._HFPlatosKeyCLIP = lambda **kw: kw
+        try:
+            (kw,) = nodes_mod.PlatosKeyHFTextEncoderLoader().load(text_encoder="hf:Qwen/Qwen3.5-0.8B", key_file="(none - raw unpatched)")
+        finally:
+            nodes_mod._validate_and_download_hf_repo, nodes_mod._HFPlatosKeyCLIP = orig_dl, orig_clip
+        self.assertIsNone(kw["key"])
+        self.assertIsNone(kw["vision_proj"])
+
+    def test_donor_offsets_from_batchencoding_tokenizer(self) -> None:
+        # transformers 5 fast tokenizers return BatchEncoding (a Mapping, not a dict)
+        from transformers import BatchEncoding
+
+        class _Tok:
+            def __call__(self, text, return_offsets_mapping=False, add_special_tokens=False):
+                return BatchEncoding({"input_ids": [1, 2], "offset_mapping": [(0, 3), (3, 7)]})
+
+        class _Wrapper:
+            tokenizer = _Tok()
+
+        self.assertEqual(nodes_mod._extract_donor_offsets(_Wrapper(), "Olá ação"), [(0, 3), (3, 7)])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

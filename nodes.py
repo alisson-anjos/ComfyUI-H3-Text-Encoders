@@ -1851,7 +1851,6 @@ class PlatosKeyHFTextEncoderLoader:
             te_lora_pairs, te_lora_scale = _load_te_lora_pairs(key_path)
             vis_lora_pairs, vis_lora_scale = _load_vis_lora_pairs(key_path)
             vision_proj = _load_vision_proj(key_path)
-        vision_start_sink = _load_vision_start_sink(key_path)
         clip = _HFPlatosKeyCLIP(
             model_id=resolved_model,
             key=key,
