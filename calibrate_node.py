@@ -135,8 +135,10 @@ def _load_hf_multilang_precached_targets(
     languages: str,
     hf_languages: str = "",
     dataset_repo: str = HF_CALIBRATION_DATASET,
-) -> Tuple[List[str], List[torch.Tensor], List[str]]:
-    """Load pre-computed Qwen3-VL-32B Layer-50 (5120d) targets for ANY of the 25 languages (zero 32B VRAM!)."""
+) -> Tuple[List[str], List[torch.Tensor], Dict[str, int], List[str]]:
+    """Returns (prompts, targets, prompts_per_language, skipped_languages).
+
+    Load pre-computed Qwen3-VL-32B Layer-50 (5120d) targets for ANY of the 25 languages (zero 32B VRAM!)."""
     from huggingface_hub import hf_hub_download
     from safetensors.torch import load_file
 
@@ -176,14 +178,17 @@ def _load_hf_multilang_precached_targets(
 
     prompts: List[str] = []
     y_list: List[torch.Tensor] = []
+    counts: Dict[str, int] = {c: 0 for c in used_codes}
     if per_lang_items:
         max_len = max(len(lst) for lst in per_lang_items)
         for i in range(max_len):
-            for lst in per_lang_items:
+            for code, lst in zip(used_codes, per_lang_items):
                 if i < len(lst) and len(prompts) < num_prompts:
                     prompts.append(lst[i][0])
                     y_list.append(lst[i][1])
-    return prompts, y_list, used_codes
+                    counts[code] += 1
+    skipped = [c for c in codes if c not in used_codes]
+    return prompts, y_list, counts, skipped
 
 
 def _load_hf_precached_vision_targets(max_images: int, dataset_repo: str = HF_CALIBRATION_DATASET) -> Tuple[List[Dict[str, Any]], List[List[torch.Tensor]]]:
@@ -584,6 +589,15 @@ def _solve_ridge_auto(
             M += (xc.T @ yc).double()
         U, _, Vh = torch.linalg.svd(M, full_matrices=False)
         W = (U @ Vh).float()
+        # Closed-form optimal global scale s = <Xc R, Yc> / ||Xc R||^2 (original Plato's Key formulation),
+        # folded into W so the saved key format (scale tensor = 1) stays unchanged.
+        num, den = 0.0, 0.0
+        for b0 in range(0, len(X_tr), 8192):
+            xr = (X_tr[b0:b0+8192] - dm).to(dev) @ W
+            yc = (Y_tr[b0:b0+8192] - tm).to(dev)
+            num += float((xr * yc).sum().item())
+            den += float(xr.pow(2).sum().item())
+        W = W * (num / max(den, 1e-12))
         pred = Xva_c @ W + tm_g
         cos_m = float(F.cosine_similarity(pred, Yva_g, dim=-1).mean().item())
         r2 = 1.0 - float(((pred - Yva_g) ** 2).sum().item()) / max(ss_tot, 1e-8)
@@ -624,17 +638,29 @@ def _solve_ridge_auto(
 
 
 class PlatosKeyCalibrateCLIP:
-    """Calibrate ANY donor ComfyUI CLIP against ANY target CLIP directly on your machine,
-    auto-save to `ComfyUI/models/clip_projections/`, and return the live patched CLIP + metrics report."""
+    """Build a Plato's Key for any text encoder so it can drive MiniMax-H3 (or another target encoder)."""
+
+    DESCRIPTION = (
+        "Builds a Plato's Key: a small .safetensors file that lets ANY text encoder (Gemma, Qwen, Mistral, ...) "
+        "stand in for MiniMax-H3's Qwen3-VL-32B.\n\n"
+        "Quick start:\n"
+        "1. Connect your encoder to 'donor_clip'. Leave 'target_clip' EMPTY (recommended): the node then uses "
+        "pre-computed Qwen3-VL-32B targets from our HuggingFace dataset, so the 32B model is never downloaded or run.\n"
+        "2. Pick your languages (preset or 'hf_languages').\n"
+        "3. Click 'Generate Plato's Key'. The key is saved to models/clip_projections/ and the report shows what was used.\n\n"
+        "Technical options (layers, alignment, solver, dataset repo, custom prompts) are under the node's advanced inputs."
+    )
 
     @classmethod
     def INPUT_TYPES(cls) -> Dict[str, Any]:
+        # NOTE: keep input names, types and ORDER stable: saved workflows store widget values by position.
         return {
             "required": {
                 "donor_clip": (
                     "CLIP",
                     {
-                        "tooltip": "Your donor encoder (from CLIPLoader or PlatosKeyHFTextEncoderLoader set to '(none - raw unpatched)').",
+                        "tooltip": "The encoder you want to use with H3. Load it with CLIPLoader, or with "
+                        "'Plato's Key Load Any HF Text Encoder' set to '(none - raw unpatched)'.",
                     },
                 ),
                 "num_prompts": (
@@ -644,35 +670,45 @@ class PlatosKeyCalibrateCLIP:
                         "min": 50,
                         "max": 6250,
                         "step": 50,
-                        "tooltip": "Number of calibration prompts (250 default for fast ~20s runs; up to 6250 to use all pre-cached multilingual prompts; 10% held out for validation).",
+                        "tooltip": "How many prompts to calibrate on. 250 is fast (about a minute). More prompts = "
+                        "slightly better key, slower run. They are split evenly across the selected languages; "
+                        "10% are held out to measure quality.",
                     },
                 ),
                 "languages": (
                     LANGUAGE_PRESETS,
                     {
                         "default": "all (EN+ZH+PT+ES+RU+JA)",
-                        "tooltip": "Prompt corpus preset: built-in 6-lang offline corpus, 'hf:all_25_languages (50k)' (downloads from Alissonerdx/PlatosKey-H3-Calibration-Dataset), or 'custom_only'.",
+                        "tooltip": "Which languages to calibrate on (quick preset). Calibrate on the languages you "
+                        "will actually prompt in. Ignored when 'hf_languages' is filled.",
                     },
                 ),
                 "multi_layer": (
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "Extract 5 well-spaced donor layers (including layer 0 lexical embeddings) for significantly higher R² and detail fidelity.",
+                        "advanced": True,
+                        "tooltip": "Read 5 layers of the encoder instead of only the last one. Keep ON: it gives a "
+                        "clearly better key.",
                     },
                 ),
                 "alignment": (
                     ["auto", "1to1", "char_overlap"],
                     {
                         "default": "auto",
-                        "tooltip": "'auto' detects whether donor & target share the exact same tokenizer (1:1) or need cross-family Char-Overlap (A@H) alignment.",
+                        "advanced": True,
+                        "tooltip": "How encoder tokens are matched to H3 tokens. 'auto' (recommended) uses 1:1 when "
+                        "both share the same tokenizer (Qwen family) and character overlap otherwise (Gemma, Mistral, ...).",
                     },
                 ),
                 "method": (
                     ["ridge", "procrustes"],
                     {
                         "default": "ridge",
-                        "tooltip": "'ridge' (recommended) auto-tunes regularization on the validation split; 'procrustes' fits an orthogonal rotation.",
+                        "advanced": True,
+                        "tooltip": "'ridge' (recommended): flexible linear map, works best for H3. 'procrustes': "
+                        "rotation + one global scale (the original Plato's Key formulation); usually much worse "
+                        "on H3 because its conditioning space is very anisotropic.",
                     },
                 ),
                 "output_filename": (
@@ -680,7 +716,8 @@ class PlatosKeyCalibrateCLIP:
                     {
                         "default": "auto",
                         "multiline": False,
-                        "tooltip": "Leave as 'auto' to auto-name and save directly into ComfyUI/models/clip_projections/ for instant reuse in PlatosKeyPatchCLIP.",
+                        "tooltip": "File name for the key. 'auto' picks a descriptive name. Saved to "
+                        "ComfyUI/models/clip_projections/, ready for 'Plato's Key Patch CLIP'.",
                     },
                 ),
             },
@@ -688,7 +725,9 @@ class PlatosKeyCalibrateCLIP:
                 "target_clip": (
                     "CLIP",
                     {
-                        "tooltip": "Optional target encoder (e.g. MiniMax-H3 Qwen3-VL-32B). Leave UNCONNECTED (recommended) to calibrate MiniMax-H3 against pre-cached Qwen3-VL-32B targets from hf_dataset_repo (default Alissonerdx/PlatosKey-H3-Calibration-Dataset) — no 32B download or VRAM needed.",
+                        "tooltip": "Leave EMPTY (recommended for H3): pre-computed Qwen3-VL-32B targets are "
+                        "downloaded instead, no 32B model needed. Connect an encoder only to calibrate against a "
+                        "different target, or to use your own prompts/images.",
                     },
                 ),
                 "vision_image_folder": (
@@ -696,7 +735,10 @@ class PlatosKeyCalibrateCLIP:
                     {
                         "default": "hf:vision_refs",
                         "multiline": False,
-                        "tooltip": "Default 'hf:vision_refs' auto-downloads 600 real H3 ref pairs (+ zero-32B vision cache!) from hf_dataset_repo. Set to '' (empty) for text-only, or paste ANY local folder path (e.g. D:\\datasets\\my_refs). Formats: (1) photo.jpg + photo.txt | (2) Multi-ref: scene_1.jpg + scene_2.jpg + scene.txt | (3) Images only.",
+                        "tooltip": "Reference-image support (Ref2VA / keyframes), experimental. "
+                        "'hf:vision_refs' = use our pre-computed image set (works without target_clip). "
+                        "Empty = text-only key. A local folder path (photo.jpg + photo.txt, or scene_1.jpg + "
+                        "scene_2.jpg + scene.txt) requires target_clip.",
                     },
                 ),
                 "max_vision_images": (
@@ -706,7 +748,8 @@ class PlatosKeyCalibrateCLIP:
                         "min": 16,
                         "max": 300,
                         "step": 16,
-                        "tooltip": "Maximum number of images to load from vision_image_folder when calibrating W_vision.",
+                        "advanced": True,
+                        "tooltip": "Maximum number of reference images used for the vision part.",
                     },
                 ),
                 "hf_dataset_repo": (
@@ -714,7 +757,9 @@ class PlatosKeyCalibrateCLIP:
                     {
                         "default": HF_CALIBRATION_DATASET,
                         "multiline": False,
-                        "tooltip": "HuggingFace dataset repo used by default for multilingual prompts, pre-cached 32B targets, and 'hf:vision_refs'. Change to another compatible HF dataset repo (e.g. 'zjwfufu/SMD-H3-T2VA-100K') if desired.",
+                        "advanced": True,
+                        "tooltip": "HuggingFace dataset with prompts and pre-computed targets. Keep the default "
+                        "unless you have your own compatible dataset.",
                     },
                 ),
                 "hf_languages": (
@@ -722,7 +767,9 @@ class PlatosKeyCalibrateCLIP:
                     {
                         "default": "",
                         "multiline": False,
-                        "tooltip": "Optional comma-separated language codes to download on-demand from Alissonerdx/PlatosKey-H3-Calibration-Dataset (25 langs: en,zh,es,pt,fr,de,ja,ko,ru,ar,hi,it,tr,pl,vi,th,id,nl,uk,sv,fa,he,cs,ro,ms — or 'all'). Add 'ref2va' to include 500 pre-cached Ref2VA instruction prompts (subject_definitions / <Subject N>), e.g. 'en, pt, ref2va'.",
+                        "tooltip": "Exact language codes, comma-separated (overrides the preset), e.g. 'en, pt, ko' "
+                        "or 'all'. Available: en, zh, es, pt, fr, de, ja, ko, ru, ar, hi, it, tr, pl, vi, th, id, nl, "
+                        "uk, sv, fa, he, cs, ro, ms. Add 'ref2va' for real Ref2VA instruction prompts.",
                     },
                 ),
                 "custom_prompts_file": (
@@ -730,7 +777,9 @@ class PlatosKeyCalibrateCLIP:
                     {
                         "default": "",
                         "multiline": False,
-                        "tooltip": "Optional path to a .txt (one prompt per line), .jsonl, or folder of .txt files in ANY language/domain.",
+                        "advanced": True,
+                        "tooltip": "Optional: path to your own prompts (.txt one per line, .jsonl, or a folder of "
+                        ".txt). Requires target_clip.",
                     },
                 ),
                 "custom_prompts": (
@@ -738,14 +787,17 @@ class PlatosKeyCalibrateCLIP:
                     {
                         "default": "",
                         "multiline": True,
-                        "tooltip": "Optional extra prompts (one per line) to include in calibration for your specific language or domain.",
+                        "advanced": True,
+                        "tooltip": "Optional: extra prompts typed here, one per line. Requires target_clip.",
                     },
                 ),
                 "inject_token0_sink": (
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "Enable universal H3 Token-0 Attention Sink on the returned patched_clip (5120-dim H3 targets).",
+                        "advanced": True,
+                        "tooltip": "Restore H3's fixed first-token vector on the returned CLIP. Keep ON: it prevents "
+                        "clipped first words in speech.",
                     },
                 ),
             },
@@ -788,16 +840,26 @@ class PlatosKeyCalibrateCLIP:
         # 1. Extract target hidden states (live target_clip OR pre-cached H3 32B targets from hf_dataset_repo!)
         y_list: List[torch.Tensor] = []
         y_offsets: List[Optional[List[Tuple[int, int]]]] = []
+        notes: List[str] = []
+        lang_counts: Dict[str, int] = {}
         if target_clip is None:
+            data_source = f"pre-computed Qwen3-VL-32B targets from {ds_repo} (no 32B model loaded)"
+            if (custom_prompts or "").strip() or (custom_prompts_file or "").strip():
+                notes.append("custom_prompts / custom_prompts_file were IGNORED: they need a connected target_clip.")
             if ds_repo.lower() == "zjwfufu/smd-h3-t2va-100k":
                 prompts, y_list = _load_smd_h3_precached_targets(int(num_prompts))
                 target_label = "minimax_h3_32b_smd"
                 languages = "smd_h3_precached"
             else:
-                prompts, y_list, used_codes = _load_hf_multilang_precached_targets(
+                prompts, y_list, lang_counts, skipped_codes = _load_hf_multilang_precached_targets(
                     int(num_prompts), languages=languages, hf_languages=hf_languages, dataset_repo=ds_repo
                 )
+                used_codes = list(lang_counts.keys())
+                if skipped_codes:
+                    notes.append(f"Languages requested but unavailable (skipped): {', '.join(skipped_codes)}.")
                 if len(prompts) < 20:
+                    notes.append("Too few pre-computed prompts found; fell back to the SMD T2VA (English) set.")
+                    lang_counts = {}
                     prompts, y_list = _load_smd_h3_precached_targets(int(num_prompts))
                     target_label = "minimax_h3_32b_smd"
                     languages = "smd_h3_precached"
@@ -805,7 +867,7 @@ class PlatosKeyCalibrateCLIP:
                     target_label = "minimax_h3_32b"
                     languages = f"precached({','.join(used_codes[:6])}{'...' if len(used_codes) > 6 else ''})"
             # Compute Qwen3 target char offsets when available so cross-family donors (Gemma 4, etc.) use exact Char-Overlap A@H!
-            from .nodes import _get_qwen3_tokenizer
+            from .nodes import _get_qwen_target_tokenizer as _get_qwen3_tokenizer
             q3_tok = _get_qwen3_tokenizer()
             if q3_tok is not None:
                 y_offsets = []
@@ -818,6 +880,7 @@ class PlatosKeyCalibrateCLIP:
             else:
                 y_offsets = [None] * len(prompts)
         else:
+            data_source = "live target_clip (prompts encoded by the connected target encoder)"
             prompts = build_calibration_prompts(
                 num_prompts=int(num_prompts),
                 language_preset=languages,
@@ -845,6 +908,10 @@ class PlatosKeyCalibrateCLIP:
 
         n_total = len(prompts)
         n_val = max(10, min(60, n_total // 10))
+        # Validation = a fixed-seed random subset, so grouped prompt files (by language/topic/source)
+        # don't end up entirely in validation.
+        _g = torch.Generator().manual_seed(1234)
+        val_idx = set(torch.randperm(n_total, generator=_g)[:n_val].tolist())
         d_target = int(y_list[0].shape[-1])
         t_tgt = time.time() - t_start
         print(f"[Plato's Key Calibrate] Target ready ({n_total} prompts, d_target={d_target}) in {t_tgt:.1f}s.", flush=True)
@@ -886,6 +953,7 @@ class PlatosKeyCalibrateCLIP:
 
         x_tr_l, y_tr_l, x_va_l, y_va_l = [], [], [], []
         used_prompts = 0
+        n_interp = 0
         for i in range(n_total):
             xi, yi = x_list[i].float(), y_list[i].float()
             if xi.shape[0] == yi.shape[0] and not use_char_ov:
@@ -897,12 +965,13 @@ class PlatosKeyCalibrateCLIP:
                 xa = xi
             else:
                 # Fallback linear sequence interpolation when offsets aren't exposed by a custom tokenizer
+                n_interp += 1
                 xa = F.interpolate(xi.T.unsqueeze(0), size=yi.shape[0], mode="linear", align_corners=False).squeeze(0).T
             used_prompts += 1
             # Skip token 0 if target is 5120-dim H3 (token 0 is the rms~224 Attention Sink)
             if d_target == 5120 and yi.shape[0] > 2 and float(yi[0].pow(2).mean().sqrt().item()) > 80.0:
                 xa, yi = xa[1:], yi[1:]
-            if i < n_val:
+            if i in val_idx:
                 x_va_l.append(xa)
                 y_va_l.append(yi)
             else:
@@ -1094,7 +1163,10 @@ class PlatosKeyCalibrateCLIP:
         out_path = proj_dir / fname
 
         meta = {
-            "platos_key_version": "0.5.3",
+            "platos_key_version": "0.5.9",
+            "data_source": "precached" if target_clip is None else "live_target",
+            "languages_used": json.dumps(lang_counts) if lang_counts else languages,
+            "val_split": "random_seed1234",
             "method": method,
             "alignment": "char_overlap_qwen" if use_char_ov else "1to1",
             "donor_label": donor_label,
@@ -1127,18 +1199,43 @@ class PlatosKeyCalibrateCLIP:
         save_file(all_save_tensors, str(out_path), metadata=meta)
 
         elapsed = time.time() - t_start
+        if n_interp:
+            notes.append(
+                f"{n_interp}/{used_prompts} prompts had no token offsets and used rough sequence interpolation; "
+                "the key may be less precise for this encoder."
+            )
+        if use_char_ov:
+            notes.append("Different tokenizer than the target: character-overlap alignment was used (normal for Gemma, Mistral, ...).")
+        if lang_counts:
+            lang_line = ", ".join(f"{c}={n}" for c, n in lang_counts.items())
+        else:
+            lang_line = str(languages)
+        vis_line = vis_report_line.strip().replace("Vision Key:", "").strip() or "not calibrated (text-only key)"
+        sep = "-" * 52
         report = (
-            f"=== Plato's Key Calibration Complete ({elapsed:.1f}s) ===\n"
-            f"Saved Key:   {out_path}\n"
-            f"Mapping:     {donor_label} ({d_donor}d) -> {target_label} ({d_target}d)\n"
-            f"Layers:      {donor_layers if donor_layers is not None else 'last'}\n"
-            f"Alignment:   {'char_overlap (A@H)' if use_char_ov else '1:1 exact tokens'} ({exact_matches}/{n_total} exact len)\n"
-            f"Dataset:     {used_prompts} prompts ({languages}) | {len(X_tr):,} train / {len(X_va):,} val tokens\n"
-            f"Solver:      {method} (best lambda={best_lam:.0f})\n"
-            f"Val Cosine:  {val_cos * 100:.2f}%\n"
-            f"Val R²:      {val_r2:.4f}\n"
-            f"Output RMS:  {p_rms:.2f} vs target {y_rms:.2f}\n"
-            f"{vis_report_line}"
+            f"=== Plato's Key ready ({elapsed:.0f}s) ===\n"
+            f"File:        {out_path.name}\n"
+            f"Folder:      {out_path.parent}\n"
+            f"Use it with: Plato's Key Patch CLIP (pick this file in key_file)\n"
+            f"{sep}\n"
+            f"DATA USED\n"
+            f"Source:      {data_source}\n"
+            f"Prompts:     {used_prompts} total ({len(X_tr):,} train / {len(X_va):,} validation tokens)\n"
+            f"Per lang:    {lang_line}\n"
+            f"{sep}\n"
+            f"TEXT KEY\n"
+            f"Encoder:     {donor_label} ({d_donor}d, layers {donor_layers if donor_layers is not None else 'last'})\n"
+            f"Target:      {target_label} ({d_target}d)\n"
+            f"Alignment:   {'character overlap' if use_char_ov else '1:1 tokens'} ({exact_matches}/{n_total} prompts with identical length)\n"
+            f"Solver:      {method}{f' (lambda={best_lam:.0f})' if method == 'ridge' else ''}\n"
+            f"Fit (val):   cosine {val_cos * 100:.2f}% | R² {val_r2:.4f} | RMS {p_rms:.2f} vs {y_rms:.2f}\n"
+            f"{sep}\n"
+            f"VISION KEY (experimental)\n"
+            f"Status:      {vis_line}\n"
+            f"{sep}\n"
+            + ("NOTES\n" + "".join(f"- {n}\n" for n in notes) + f"{sep}\n" if notes else "")
+            + "Fit numbers measure how close the embeddings are, not video/speech quality.\n"
+            "Always check with a real generation (e.g. a prompt with quoted dialogue).\n"
         )
         print(report, flush=True)
 

@@ -65,7 +65,7 @@ app.registerExtension({
             ].join(";");
 
             const statusBox = document.createElement("pre");
-            statusBox.textContent = "Ready — click Generate to calibrate & save .safetensors into models/clip_projections/ (no downstream nodes required).";
+            statusBox.textContent = "Ready.\n1. Connect your encoder to donor_clip (leave target_clip empty).\n2. Pick languages.\n3. Click the button above. Only this node runs; the key is saved to models/clip_projections/.";
             statusBox.style.cssText = [
                 "margin:0",
                 "padding:6px 8px",
@@ -74,10 +74,11 @@ app.registerExtension({
                 "border:1px solid rgba(255,255,255,0.12)",
                 "color:#cbd5e1",
                 "font-size:11px",
+                "font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace",
                 "line-height:1.35",
                 "white-space:pre-wrap",
                 "word-break:break-word",
-                "max-height:150px",
+                "max-height:340px",
                 "overflow-y:auto",
             ].join(";");
 
@@ -86,7 +87,7 @@ app.registerExtension({
                 btn.style.opacity = "0.65";
                 btn.textContent = "⏳ Calibrating Plato's Key...";
                 statusBox.style.color = "#fde68a";
-                statusBox.textContent = "Queued calibration subgraph (only donor/target -> PlatosKeyCalibrateCLIP). Watch ComfyUI console for live progress...";
+                statusBox.textContent = "Running... (only this node and its inputs). First run downloads the pre-computed targets; progress is in the ComfyUI console.";
                 try {
                     const p = await app.graphToPrompt();
                     const subOutput = buildSubgraphPrompt(p.output, node.id);
@@ -115,6 +116,21 @@ app.registerExtension({
             node.setSize([Math.max(node.size[0], 430), Math.max(node.size[1], 560)]);
             return res;
         };
+
+        // Reset the button if the run fails on the server (otherwise it stays stuck on "Calibrating...").
+        if (!window.__pkErrorHookInstalled) {
+            window.__pkErrorHookInstalled = true;
+            api.addEventListener("execution_error", (ev) => {
+                const d = ev?.detail || {};
+                const n = app.graph?.getNodeById?.(Number(d.node_id));
+                if (!n || !n._pkBtn) return;
+                n._pkBtn.disabled = false;
+                n._pkBtn.style.opacity = "1";
+                n._pkBtn.textContent = "⚡ Generate Plato's Key (Run Only This Node)";
+                n._pkStatus.style.color = "#fca5a5";
+                n._pkStatus.textContent = `Failed: ${d.exception_message || "see ComfyUI console"}`;
+            });
+        }
 
         const origOnExecuted = nodeType.prototype.onExecuted;
         nodeType.prototype.onExecuted = function (message) {

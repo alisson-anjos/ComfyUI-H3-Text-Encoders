@@ -63,39 +63,66 @@ If both your donor and target are VLMs (e.g. Qwen 3.5 / 3.8 or Gemma 4 → MiniM
 
 ## Node Parameters & Tips
 
+The node shows only the inputs most people need. Technical options are under the node's **advanced inputs** (collapsed by default); the defaults are the recommended values. Hover any input for a short explanation.
+
+**Main inputs**
+
 | Parameter | Recommended | What It Does |
 |---|---|---|
-| `target_clip` | *(optional)* | Target encoder (`CLIPLoader`). **Leave unconnected** to calibrate MiniMax-H3 directly from pre-cached `BF16` Layer-50 (`5120d`) targets in [**`zjwfufu/SMD-H3-T2VA-100K`**](https://huggingface.co/datasets/zjwfufu/SMD-H3-T2VA-100K) — **zero 32B VRAM needed!** |
-| `num_prompts` | `400`–`800` | Number of calibration prompts (`50`–`2000`). `400` takes ~1–2 min on consumer GPUs and already yields `93–98%+` cosine on same-tokenizer models. |
-| `languages` | `all (EN+ZH+PT+ES+RU+JA)` or `hf:all_25_languages (50k)` | Selects built-in 6-lang offline corpus, the 51.5K 25-language HF dataset ([`Alissonerdx/PlatosKey-H3-Calibration-Dataset`](https://huggingface.co/datasets/Alissonerdx/PlatosKey-H3-Calibration-Dataset)), or `custom_only`. |
-| `hf_languages` | `""` or e.g. `ko, en, fr` | Comma-separated codes from 25 languages (`en,zh,es,pt,fr,de,ja,ko,ru,ar,hi,it,tr,pl,vi,th,id,nl,uk,sv,fa,he,cs,ro,ms` or `all`) downloaded on-demand (~300 KB/lang). |
-| `custom_prompts_file` | *(optional)* | Path to a `.txt` (1 prompt/line), `.jsonl`, or folder of `.txt` files in **any language or domain**. |
-| `multi_layer` | `True` | Extracts 5 well-spaced donor layers (including `layer 0` lexical embeddings) instead of only the final layer — significantly higher `R²` and sharper details. |
-| `alignment` | `auto` | Automatically detects whether donor & target share the same tokenizer (`1:1`) or differ (`Char-Overlap A@H` resampling). |
-| `method` | `ridge` | Closed-form Ridge regression with automatic lambda sweep on a held-out 10% validation split (recommended over orthogonal `procrustes` for cross-dim mapping). |
-| `output_filename` | `auto` | Auto-names the key (e.g. `pk_ridge_1to1_qwen35_9b_to_qwen3vl_32b_all_400p.safetensors`) and saves straight into `ComfyUI/models/clip_projections/`. |
-| `vision_image_folder` | `""` *(empty)* or folder path | Optional folder path (e.g. `D:\datasets\my_refs` or a subfolder of `ComfyUI/input/`): when set (≥ 8 images), also calibrates & bundles `W_vision` into the same `.safetensors` key. Supports `photo.jpg + photo.txt`, multi-ref `scene_1.jpg + scene_2.jpg + scene.txt`, or image-only fallback. |
-| `max_vision_images` | `80` | Maximum number of images (`16`–`300`) sampled from `vision_image_folder` for `W_vision` calibration. |
-| `custom_prompts` | *(optional)* | Paste domain-specific prompts (one per line — anime, product ads, specific languages, character dialogue) to blend into the calibration set. |
-| `inject_token0_sink` | `True` | Restores MiniMax-H3's 20 KB Token-0 Attention Sink on 5,120-dim targets to prevent clipped opening words in generated audio. |
+| `donor_clip` | — | The encoder you want to use with H3 (`CLIPLoader`, or `Plato's Key Load Any HF Text Encoder` set to `(none - raw unpatched)`). |
+| `target_clip` | **leave empty** | Empty = use pre-computed `Qwen3-VL-32B` Layer-50 targets from [`Alissonerdx/PlatosKey-H3-Calibration-Dataset`](https://huggingface.co/datasets/Alissonerdx/PlatosKey-H3-Calibration-Dataset): no 32B download or VRAM. Connect an encoder only to calibrate against another target or to use your own prompts/images. |
+| `num_prompts` | `250` | Prompts used for calibration, split evenly across the selected languages. 10% (a fixed-seed random subset) is held out for validation. |
+| `languages` | `all (EN+ZH+PT+ES+RU+JA)` | Quick language preset. Ignored when `hf_languages` is filled. |
+| `hf_languages` | e.g. `en, pt, ref2va` | Exact codes (overrides the preset): `en,zh,es,pt,fr,de,ja,ko,ru,ar,hi,it,tr,pl,vi,th,id,nl,uk,sv,fa,he,cs,ro,ms`, `all`, plus `ref2va` for real Ref2VA instruction prompts. |
+| `vision_image_folder` | `hf:vision_refs` | Reference-image support (experimental). `hf:vision_refs` = pre-computed image set (no target needed). Empty = text-only key. A local folder (`photo.jpg + photo.txt`, or `scene_1.jpg + scene_2.jpg + scene.txt`) requires `target_clip`. |
+| `output_filename` | `auto` | Saved to `ComfyUI/models/clip_projections/`, ready for `Plato's Key Patch CLIP`. |
+
+**Advanced inputs**
+
+| Parameter | Default | What It Does |
+|---|---|---|
+| `multi_layer` | `True` | Reads 5 encoder layers (including layer 0) instead of only the last one. Keep on. |
+| `alignment` | `auto` | 1:1 tokens for same-tokenizer encoders (Qwen family), character overlap otherwise (Gemma, Mistral, ...). |
+| `method` | `ridge` | `ridge` works best on H3. `procrustes` = rotation + one closed-form global scale (the original Plato's Key formulation); usually much worse on H3 because its conditioning space is very anisotropic. |
+| `max_vision_images` | `80` | Maximum reference images for the vision part. |
+| `hf_dataset_repo` | our dataset | Change only if you have your own compatible dataset. |
+| `custom_prompts_file` / `custom_prompts` | empty | Your own prompts. **Require `target_clip`** (ignored in pre-computed mode; the report says so). |
+| `inject_token0_sink` | `True` | Restores H3's fixed first-token vector to prevent clipped first words in speech. |
 
 ---
 
 ## Reading `metrics_report`
 
 ```text
-=== Plato's Key Calibration Complete (48.2s) ===
-Saved Key:   .../ComfyUI/models/clip_projections/pk_ridge_1to1_qwen35_4b_to_qwen3vl_32b_all_400p.safetensors
-Mapping:     qwen35_4b (12800d) -> qwen3vl_32b (5120d)
-Layers:      [0, -2, -7, -16, -25]
-Alignment:   1:1 exact tokens (400/400 exact len)
-Dataset:     400 prompts (all (EN+ZH+PT+ES+RU+JA)) | 22,410 train / 2,480 val tokens
-Solver:      ridge (best lambda=1000)
-Val Cosine:  95.80%
-Val R²:      0.9120
-Output RMS:  3.82 vs target 4.01
+=== Plato's Key ready (61s) ===
+File:        pk_ridge_charov_gemma4_to_minimax_h3_32b_precached_en_250p.safetensors
+Folder:      .../ComfyUI/models/clip_projections
+Use it with: Plato's Key Patch CLIP (pick this file in key_file)
+----------------------------------------------------
+DATA USED
+Source:      pre-computed Qwen3-VL-32B targets from Alissonerdx/PlatosKey-H3-Calibration-Dataset (no 32B model loaded)
+Prompts:     250 total (61,204 train / 6,880 validation tokens)
+Per lang:    en=84, pt=83, ref2va=83
+----------------------------------------------------
+TEXT KEY
+Encoder:     gemma4 (12800d, layers [0, -2, -8, -16, -24])
+Target:      minimax_h3_32b (5120d)
+Alignment:   character overlap (0/250 prompts with identical length)
+Solver:      ridge (lambda=50000)
+Fit (val):   cosine 95.10% | R² 0.8010 | RMS 3.90 vs 4.01
+----------------------------------------------------
+VISION KEY (experimental)
+Status:      W_vision (gemma4, 80 imgs: ...) | Val Vision Cos=84.40% (mean baseline=80.00%) | R²=0.2018
+----------------------------------------------------
+NOTES
+- Different tokenizer than the target: character-overlap alignment was used (normal for Gemma, Mistral, ...).
+----------------------------------------------------
 ```
 
-- **Val Cosine (`>92%`) & Val R² (`>0.85`):** Excellent visual fidelity and prompt adherence.
-- **Output RMS vs Target RMS:** Should be within ~10–15% of the target RMS.
+(Illustrative values.)
+
+- **DATA USED / Per lang:** what actually went into the key. Requested languages that could not be downloaded are listed under NOTES.
+- **Fit (val):** how close the mapped embeddings are to H3's on held-out prompts. Higher is better, and Output RMS should be within ~10–15% of the target. These numbers do **not** measure video or speech quality: always check a real generation (e.g. a prompt with quoted dialogue).
+- **Vision:** compare `Val Vision Cos` with the `mean baseline`. If they are close, the vision projection adds little over a constant vector.
+- **NOTES:** warnings worth reading, e.g. ignored custom prompts or encoders without token offsets (rough interpolation, less precise key).
 - **Need even stronger spoken audio / multi-shot or VLM vision?** See [`docs/PK_LORA.md`](PK_LORA.md) and [`scripts/vision/`](../scripts/vision/) for our bundled Text Encoder LoRA (`pk_lora`) and Vision Tower LoRA (`vis_lora`) training pipeline.
