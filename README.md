@@ -21,7 +21,7 @@ All pre-calibrated `.safetensors` keys live on HuggingFace: [**`Alissonerdx/TE-P
 
 ![Plato's Key + Forced Qwen Segmentation + Bundled TE LoRA Architecture](showcase/H3_PlatosKey_v030_PK_LoRA_Diagram.png)
 
-> **Deep-Dive Docs:** [`docs/CALIBRATE_ANY_CLIP.md`](docs/CALIBRATE_ANY_CLIP.md) (calibrate ANY local or HuggingFace LLM/VLM in ComfyUI) · [`docs/PK_LORA.md`](docs/PK_LORA.md) (how `pk_lora`, `W_vision` & `vis_lora` work) · [`CHAR_OVERLAP_V6.md`](CHAR_OVERLAP_V6.md) (how `charov` `A @ H` works) · [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md) (Ridge vs Procrustes & custom calibration).
+> **Deep-Dive Docs & Example Workflows:** [`docs/CALIBRATE_ANY_CLIP.md`](docs/CALIBRATE_ANY_CLIP.md) (calibrate ANY local or HuggingFace LLM/VLM + `W_vision` in ComfyUI) · [**`workflows/`**](workflows/) (3 drag-and-drop calibration workflows: native `text_encoders`, HF auto-download, and `W_vision` image folder) · [`docs/PK_LORA.md`](docs/PK_LORA.md) (how `pk_lora`, `W_vision` & `vis_lora` work) · [`CHAR_OVERLAP_V6.md`](CHAR_OVERLAP_V6.md) (how `charov` `A @ H` works) · [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md) (Ridge vs Procrustes & custom calibration).
 
 ---
 

@@ -1,6 +1,14 @@
 # Calibrate Your Own Plato's Key for ANY LLM / VLM (`v0.5.0+`)
 
-You can calibrate a drop-in **Plato's Key (`.safetensors`)** for **any** text encoder — native ComfyUI checkpoints (`CLIPLoader`) or **any HuggingFace `transformers` LLM / VLM** — directly inside ComfyUI, 100% offline after the model is downloaded.
+You can calibrate a drop-in **Plato's Key (`.safetensors`)** — including optional **VLM Vision (`W_vision`)** — for **any** text encoder (native ComfyUI checkpoints via `CLIPLoader` or **any HuggingFace `transformers` LLM / VLM**) directly inside ComfyUI, 100% offline after the model is downloaded.
+
+## Ready-to-Use Example Workflows (Drag & Drop into ComfyUI)
+
+| Workflow | Use Case |
+|---|---|
+| [`workflows/calibrate_native_text_encoder.json`](../workflows/calibrate_native_text_encoder.json) | Load a donor encoder from `ComfyUI/models/text_encoders/` (`CLIPLoader`) → calibrate against `MiniMax-H3 32B` (or any target CLIP). |
+| [`workflows/calibrate_hf_download_vlm.json`](../workflows/calibrate_hf_download_vlm.json) | Auto-validate & download **any** HuggingFace VLM/LLM (`hf_download_repo`) → calibrate directly in ComfyUI. |
+| [`workflows/calibrate_with_image_folder_vision.json`](../workflows/calibrate_with_image_folder_vision.json) | Pick an image folder from `ComfyUI/input/` (`vision_image_folder` dropdown) → calibrate **both Text (`W_text`) + VLM Vision (`W_vision`)** into 1 `.safetensors` key! |
 
 ---
 
@@ -30,6 +38,16 @@ You can calibrate a drop-in **Plato's Key (`.safetensors`)** for **any** text en
 
 ---
 
+## Option C — Also Calibrate VLM Vision (`W_vision`) from an Image Folder
+
+If both your donor and target are VLMs (e.g. Qwen 3.5 / 3.8 or Gemma 4 → MiniMax-H3 `Qwen3-VL-32B`):
+
+1. Place **16–300 diverse images** (`.jpg`, `.png`, `.webp`) inside `ComfyUI/input/` or a subfolder such as `ComfyUI/input/my_vision_refs/`.
+2. On **`Plato's Key Calibrate Any CLIP (Auto)`**, select that folder in the **`vision_image_folder`** dropdown (no manual paths needed!) and set **`max_vision_images`** (default `80`).
+3. Run once — the node calibrates **`W_text`** on the multilingual prompt corpus **and** **`W_vision`** on your image folder (automatically filtering `<0.5%` vision sinks `rms < 40.0` and handling both Qwen 1:1 32 px grids and Gemma 4 2D bilinear spatial alignment), bundling both into **1 single `.safetensors` key**!
+
+---
+
 ## Node Parameters & Tips
 
 | Parameter | Recommended | What It Does |
@@ -40,6 +58,8 @@ You can calibrate a drop-in **Plato's Key (`.safetensors`)** for **any** text en
 | `alignment` | `auto` | Automatically detects whether donor & target share the same tokenizer (`1:1`) or differ (`Char-Overlap A@H` resampling). |
 | `method` | `ridge` | Closed-form Ridge regression with automatic lambda sweep on a held-out 10% validation split (recommended over orthogonal `procrustes` for cross-dim mapping). |
 | `output_filename` | `auto` | Auto-names the key (e.g. `pk_ridge_1to1_qwen35_9b_to_qwen3vl_32b_all_400p.safetensors`) and saves straight into `ComfyUI/models/clip_projections/`. |
+| `vision_image_folder` | `none (text-only)` or subfolder | Optional dropdown of `ComfyUI/input/` folders: when set (≥ 8 images), also calibrates & bundles `W_vision` into the same `.safetensors` key. |
+| `max_vision_images` | `80` | Maximum number of images (`16`–`300`) sampled from `vision_image_folder` for `W_vision` calibration. |
 | `custom_prompts` | *(optional)* | Paste domain-specific prompts (one per line — anime, product ads, specific languages, character dialogue) to blend into the calibration set. |
 | `inject_token0_sink` | `True` | Restores MiniMax-H3's 20 KB Token-0 Attention Sink on 5,120-dim targets to prevent clipped opening words in generated audio. |
 

@@ -1,0 +1,175 @@
+{
+  "last_node_id": 5,
+  "last_link_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "CLIPLoader",
+      "pos": [80, 140],
+      "size": [340, 110],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [1],
+          "slot_index": 0
+        }
+      ],
+      "title": "1. Donor CLIP (from models/text_encoders/)",
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen_3.5_4b_fp8mixed.safetensors",
+        "minimax_h3",
+        "default"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [80, 320],
+      "size": [340, 110],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [2],
+          "slot_index": 0
+        }
+      ],
+      "title": "2. Target CLIP (e.g. MiniMax-H3 Qwen3-VL-32B)",
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen_3_vl_32b_fp8_e4m3fn.safetensors",
+        "minimax_h3",
+        "default"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "PlatosKeyCalibrateCLIP",
+      "pos": [500, 140],
+      "size": [420, 380],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "donor_clip",
+          "type": "CLIP",
+          "link": 1
+        },
+        {
+          "name": "target_clip",
+          "type": "CLIP",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "patched_clip",
+          "type": "CLIP",
+          "links": [3],
+          "slot_index": 0
+        },
+        {
+          "name": "metrics_report",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 1
+        },
+        {
+          "name": "key_path",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 2
+        }
+      ],
+      "title": "Plato's Key Calibrate Any CLIP (Auto)",
+      "properties": {
+        "Node name for S&R": "PlatosKeyCalibrateCLIP"
+      },
+      "widgets_values": [
+        400,
+        "all (EN+ZH+PT+ES+RU+JA)",
+        true,
+        "auto",
+        "ridge",
+        "auto",
+        "none (text-only)",
+        80,
+        "",
+        true
+      ]
+    },
+    {
+      "id": 4,
+      "type": "CLIPTextEncode",
+      "pos": [1000, 140],
+      "size": [360, 160],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": null,
+          "slot_index": 0
+        }
+      ],
+      "title": "Ready to Use Immediately (Wire to H3 Sampler)",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "Cinematic wide shot of a neon-lit Tokyo alley in the rain, reflections on wet asphalt, slow dolly forward."
+      ]
+    },
+    {
+      "id": 5,
+      "type": "Note",
+      "pos": [80, 490],
+      "size": [840, 170],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "How to Use — Calibrate from ComfyUI models/text_encoders/",
+      "properties": {},
+      "widgets_values": [
+        "1. Pick ANY Donor model from ComfyUI/models/text_encoders/ in Node 1 (e.g. Qwen 3.5, Gemma 4, Mistral, etc.).\n2. Pick your Target model in Node 2 (e.g. MiniMax-H3 Qwen3-VL-32B). Sequential VRAM offload runs Target -> unloads -> runs Donor -> unloads -> solves Ridge.\n3. Press Queue Prompt! In ~2-4 minutes your new Plato's Key .safetensors is saved automatically to ComfyUI/models/clip_projections/.\n4. patched_clip is ready to wire directly into CLIPTextEncode / MiniMax-H3, and next time you can load the saved key via PlatosKeyPatchCLIP!"
+      ],
+      "color": "#232",
+      "bgcolor": "#353"
+    }
+  ],
+  "links": [
+    [1, 1, 0, 3, 0, "CLIP"],
+    [2, 2, 0, 3, 1, "CLIP"],
+    [3, 3, 0, 4, 0, "CLIP"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

@@ -78,6 +78,44 @@ def _get_clip_projections_dir() -> Path:
     return d
 
 
+def _get_input_dir() -> Path:
+    if folder_paths is not None:
+        try:
+            return Path(folder_paths.get_input_directory())
+        except Exception:
+            pass
+    return Path.cwd() / "input"
+
+
+def discover_input_image_folders() -> List[str]:
+    """List 'none (text-only)', ComfyUI's input root, and any subfolders inside ComfyUI/input/ containing images."""
+    out = ["none (text-only)"]
+    inp = _get_input_dir()
+    if inp.is_dir():
+        out.append("input (root)")
+        try:
+            for sub in sorted(inp.iterdir()):
+                if sub.is_dir() and not sub.name.startswith("."):
+                    out.append(sub.name)
+        except Exception:
+            pass
+    return out
+
+
+def _gemma4_grid_size(height: int, width: int, patch_size: int = 16, max_patches: int = 280 * 9, pooling_k: int = 3) -> Tuple[int, int]:
+    target_px = max_patches * patch_size ** 2
+    factor = math.sqrt(target_px / max(height * width, 1))
+    side_mult = pooling_k * patch_size
+    th = math.floor(factor * height / side_mult) * side_mult
+    tw = math.floor(factor * width / side_mult) * side_mult
+    max_side = (max_patches // pooling_k ** 2) * side_mult
+    if th == 0:
+        th, tw = side_mult, min(math.floor(width / max(height, 1)) * side_mult, max_side)
+    elif tw == 0:
+        tw, th = side_mult, min(math.floor(height / max(width, 1)) * side_mult, max_side)
+    return max(1, th // side_mult), max(1, tw // side_mult)
+
+
 def _find_inner_clip_models(csm: Any) -> List[Any]:
     if csm is None:
         return []
@@ -333,6 +371,23 @@ class PlatosKeyCalibrateCLIP:
                 ),
             },
             "optional": {
+                "vision_image_folder": (
+                    discover_input_image_folders(),
+                    {
+                        "default": "none (text-only)",
+                        "tooltip": "Optional: pick a subfolder inside ComfyUI/input/ (or 'input (root)') to also calibrate & bundle W_vision (VLM Vision) into the same .safetensors file!",
+                    },
+                ),
+                "max_vision_images": (
+                    "INT",
+                    {
+                        "default": 80,
+                        "min": 16,
+                        "max": 300,
+                        "step": 16,
+                        "tooltip": "Maximum number of images to load from vision_image_folder when calibrating W_vision.",
+                    },
+                ),
                 "custom_prompts": (
                     "STRING",
                     {
@@ -366,6 +421,8 @@ class PlatosKeyCalibrateCLIP:
         alignment: str = "auto",
         method: str = "ridge",
         output_filename: str = "auto",
+        vision_image_folder: str = "none (text-only)",
+        max_vision_images: int = 80,
         custom_prompts: str = "",
         inject_token0_sink: bool = True,
     ) -> Tuple[Any, str, str]:
@@ -478,12 +535,147 @@ class PlatosKeyCalibrateCLIP:
             X_tr, Y_tr, X_va, Y_va, method=method
         )
 
-        # 4. Save automatically into ComfyUI/models/clip_projections/
+        # 4. Optional W_vision calibration from a folder inside ComfyUI/input/
+        vis_tensors: Dict[str, torch.Tensor] = {}
+        vis_report_line = ""
+        vis_arch = ""
+        if vision_image_folder and vision_image_folder != "none (text-only)":
+            from PIL import Image as _PILImage
+            import numpy as _np
+
+            inp_root = _get_input_dir()
+            img_folder = inp_root if vision_image_folder == "input (root)" else (inp_root / vision_image_folder)
+            exts = {".jpg", ".jpeg", ".png", ".webp"}
+            img_paths = sorted([p for p in img_folder.iterdir() if p.is_file() and p.suffix.lower() in exts])[: int(max_vision_images)] if img_folder.is_dir() else []
+            if len(img_paths) >= 8:
+                print(f"[Plato's Key Calibrate] Calibrating W_vision on {len(img_paths)} images from {img_folder}...", flush=True)
+                pil_imgs, t_imgs = [], []
+                for ip in img_paths:
+                    try:
+                        im = _PILImage.open(ip).convert("RGB")
+                        w, h = im.size
+                        sc = min(512.0 / max(w, h), 1.0)
+                        nw, nh = max(64, int(round(w * sc / 32.0)) * 32), max(64, int(round(h * sc / 32.0)) * 32)
+                        if (nw, nh) != (w, h):
+                            im = im.resize((nw, nh), _PILImage.Resampling.BICUBIC)
+                        pil_imgs.append(im)
+                        t_imgs.append(torch.from_numpy(_np.array(im, dtype=_np.float32) / 255.0).unsqueeze(0))
+                    except Exception:
+                        continue
+
+                if len(t_imgs) >= 8:
+                    # Extract target vision tokens
+                    def _hook_ei(csm_obj):
+                        cap_ei = [[]]
+                        hs = []
+                        if csm_obj is not None and hasattr(csm_obj, "modules"):
+                            for m in csm_obj.modules():
+                                if (hasattr(m, "visual") or hasattr(m, "vision_model")) and hasattr(m, "forward"):
+                                    def _pre(_m, _a, _kw):
+                                        ei = _kw.get("embeds_info")
+                                        if isinstance(ei, list) and ei:
+                                            cap_ei[0] = list(ei)
+                                    hs.append(m.register_forward_pre_hook(_pre, with_kwargs=True))
+                        return cap_ei, hs
+
+                    y_vis_blocks = []
+                    cap_t, hs_t = _hook_ei(getattr(target_clip, "cond_stage_model", None))
+                    with torch.inference_mode():
+                        for idx_i, im_t in enumerate(t_imgs):
+                            cap_t[0] = []
+                            toks_v = target_clip.tokenize("A cinematic scene of <Picture 1>.", llama_template="<Picture 1>: <|vision_start|><|image_pad|><|vision_end|>{}", images=[im_t])
+                            c_v = target_clip.encode_from_tokens_scheduled(toks_v)[0][0]
+                            if c_v.ndim == 4:
+                                c_v = c_v[:, -1]
+                            ei_v = [e for e in cap_t[0] if e.get("type") == "image"]
+                            if ei_v:
+                                s_v, sz_v = ei_v[0]["index"], ei_v[0]["size"]
+                                y_vis_blocks.append(c_v[0, max(0, s_v - 1) : s_v + sz_v + 1].to(torch.float16).cpu())
+                            else:
+                                y_vis_blocks.append(None)
+                    for hk in hs_t:
+                        hk.remove()
+                    _unload_vram()
+
+                    # Detect Gemma 4 vs Qwen vision on donor
+                    d_csm = getattr(donor_clip, "cond_stage_model", None)
+                    is_gemma4_v = d_csm is not None and hasattr(d_csm, "modules") and any(hasattr(m, "vision_model") for m in d_csm.modules())
+                    vis_arch = "gemma4" if is_gemma4_v else "qwen"
+                    d_tpl = "<Picture 1>: <|image><|image|><image|>{}" if is_gemma4_v else "<Picture 1>: <|vision_start|><|image_pad|><|vision_end|>{}"
+
+                    x_vis_tr, y_vis_tr, x_vis_va, y_vis_va = [], [], [], []
+                    n_vval = max(2, len(t_imgs) // 8)
+                    cap_d, hs_d = _hook_ei(d_csm)
+                    with torch.inference_mode(), _set_clip_layer_mode(donor_clip, all_layers=bool(multi_layer)):
+                        for idx_i, (im_p, im_t) in enumerate(zip(pil_imgs, t_imgs)):
+                            yb = y_vis_blocks[idx_i]
+                            if yb is None:
+                                continue
+                            cap_d[0] = []
+                            kw_d = {"llama_template": d_tpl, "images": [im_t]}
+                            if is_gemma4_v:
+                                kw_d["skip_template"] = False
+                            toks_d = donor_clip.tokenize("A cinematic scene of <Picture 1>.", **kw_d)
+                            h_d = donor_clip.encode_from_tokens_scheduled(toks_d)[0][0]
+                            ei_d = [e for e in cap_d[0] if e.get("type") == "image"]
+                            if not ei_d:
+                                continue
+                            s_d, sz_d = ei_d[0]["index"], ei_d[0]["size"]
+                            h_cat_d = torch.cat([h_d[0, li] for li in donor_layers], dim=-1).float() if (h_d.ndim == 4 and donor_layers) else h_d[0].float()
+                            if not is_gemma4_v and (sz_d + 2) == yb.shape[0]:
+                                xb = h_cat_d[max(0, s_d - 1) : s_d + sz_d + 1]
+                            else:
+                                w, h = im_p.size
+                                hg, wg = _gemma4_grid_size(h, w)
+                                hq, wq = h // 32, w // 32
+                                if hg * wg != sz_d:
+                                    hg = max(1, int(round(math.sqrt(sz_d * h / max(w, 1)))))
+                                    while sz_d % hg != 0 and hg > 1:
+                                        hg -= 1
+                                    wg = sz_d // hg
+                                if hq * wq + 2 != yb.shape[0]:
+                                    continue
+                                hs_tok = h_cat_d[max(0, s_d - 1) : s_d]
+                                hg_tok = h_cat_d[s_d : s_d + sz_d].reshape(hg, wg, -1).permute(2, 0, 1).unsqueeze(0)
+                                hr_tok = F.interpolate(hg_tok, size=(hq, wq), mode="bilinear", align_corners=False).squeeze(0).permute(1, 2, 0).reshape(hq * wq, -1)
+                                he_tok = h_cat_d[s_d + sz_d : s_d + sz_d + 1]
+                                xb = torch.cat([hs_tok, hr_tok, he_tok], dim=0)
+                            if xb.shape[0] != yb.shape[0]:
+                                continue
+                            yb_f = yb.float()
+                            ok_v = yb_f.pow(2).mean(-1).sqrt() < 40.0
+                            xb, yb_f = xb[ok_v].cpu(), yb_f[ok_v].cpu()
+                            if idx_i < n_vval:
+                                x_vis_va.append(xb); y_vis_va.append(yb_f)
+                            else:
+                                x_vis_tr.append(xb); y_vis_tr.append(yb_f)
+                    for hk in hs_d:
+                        hk.remove()
+                    _unload_vram()
+
+                    if x_vis_tr and x_vis_va:
+                        Xv_tr, Yv_tr = torch.cat(x_vis_tr, 0), torch.cat(y_vis_tr, 0)
+                        Xv_va, Yv_va = torch.cat(x_vis_va, 0), torch.cat(y_vis_va, 0)
+                        Wv, dmv, tmv, vr2, vcos, vlam, _, _ = _solve_ridge_auto(
+                            Xv_tr, Yv_tr, Xv_va, Yv_va, method="ridge",
+                            lambdas=(10000.0, 50000.0, 150000.0, 400000.0, 1000000.0),
+                        )
+                        vis_tensors = {
+                            "vision_R": Wv.to(torch.float16).contiguous(),
+                            "vision_donor_mean": dmv.to(torch.float16).contiguous(),
+                            "vision_target_mean": tmv.to(torch.float16).contiguous(),
+                        }
+                        vis_report_line = f"Vision Key:  W_vision ({vis_arch}, {len(t_imgs)} imgs) | Val Vision Cos={vcos*100:.2f}% | R²={vr2:.4f}\n"
+            else:
+                vis_report_line = f"Vision Key:  skipped (found {len(img_paths)} images in '{vision_image_folder}'; need >= 8)\n"
+
+        # 5. Save automatically into ComfyUI/models/clip_projections/
         proj_dir = _get_clip_projections_dir()
         lang_tag = _sanitize_slug(languages.split(" ")[0])
         align_tag = "charov" if use_char_ov else "1to1"
+        vis_tag = "_vision" if vis_tensors else ""
         if not output_filename or output_filename.strip().lower() == "auto":
-            fname = f"pk_{method}_{align_tag}_{donor_label}_to_{target_label}_{lang_tag}_{n_total}p.safetensors"
+            fname = f"pk_{method}_{align_tag}{vis_tag}_{donor_label}_to_{target_label}_{lang_tag}_{n_total}p.safetensors"
         else:
             fname = output_filename.strip()
             if not fname.endswith(".safetensors"):
@@ -491,7 +683,7 @@ class PlatosKeyCalibrateCLIP:
         out_path = proj_dir / fname
 
         meta = {
-            "platos_key_version": "0.5.0",
+            "platos_key_version": "0.5.3",
             "method": method,
             "alignment": "char_overlap_qwen" if use_char_ov else "1to1",
             "donor_label": donor_label,
@@ -506,21 +698,22 @@ class PlatosKeyCalibrateCLIP:
             "val_cos": f"{val_cos:.5f}",
             "val_r2": f"{val_r2:.5f}",
         }
+        if vis_tensors:
+            meta["has_vision_proj"] = "true"
+            meta["vision_arch"] = vis_arch
         if donor_layers is not None:
             meta["donor_layers"] = json.dumps(donor_layers)
         else:
             meta["donor_layer"] = "-1"
 
-        save_file(
-            {
-                "R": W.to(torch.float16).contiguous(),
-                "scale": torch.tensor([1.0], dtype=torch.float32),
-                "donor_mean": dm.to(torch.float16).contiguous(),
-                "target_mean": tm.to(torch.float16).contiguous(),
-            },
-            str(out_path),
-            metadata=meta,
-        )
+        all_save_tensors = {
+            "R": W.to(torch.float16).contiguous(),
+            "scale": torch.tensor([1.0], dtype=torch.float32),
+            "donor_mean": dm.to(torch.float16).contiguous(),
+            "target_mean": tm.to(torch.float16).contiguous(),
+        }
+        all_save_tensors.update(vis_tensors)
+        save_file(all_save_tensors, str(out_path), metadata=meta)
 
         elapsed = time.time() - t_start
         report = (
@@ -534,13 +727,15 @@ class PlatosKeyCalibrateCLIP:
             f"Val Cosine:  {val_cos * 100:.2f}%\n"
             f"Val R²:      {val_r2:.4f}\n"
             f"Output RMS:  {p_rms:.2f} vs target {y_rms:.2f}\n"
+            f"{vis_report_line}"
         )
         print(report, flush=True)
 
         if hasattr(donor_clip, "model_id") and hasattr(donor_clip, "clone"):
-            from .nodes import get_cached_key
+            from .nodes import _load_vision_proj, get_cached_key
             patched_clip = donor_clip.clone()
             patched_clip.key = get_cached_key(out_path)
+            patched_clip.vision_proj = _load_vision_proj(out_path)
             patched_clip.inject_token0_sink = bool(inject_token0_sink)
         else:
             (patched_clip,) = PlatosKeyPatchCLIP().patch(

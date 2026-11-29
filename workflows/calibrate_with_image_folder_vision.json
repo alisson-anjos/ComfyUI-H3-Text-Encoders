@@ -1,0 +1,175 @@
+{
+  "last_node_id": 5,
+  "last_link_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "CLIPLoader",
+      "pos": [80, 140],
+      "size": [340, 110],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [1],
+          "slot_index": 0
+        }
+      ],
+      "title": "1. Donor VLM (from models/text_encoders/)",
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen_3.5_4b_fp8mixed.safetensors",
+        "minimax_h3",
+        "default"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [80, 320],
+      "size": [340, 110],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [2],
+          "slot_index": 0
+        }
+      ],
+      "title": "2. Target VLM (MiniMax-H3 Qwen3-VL-32B)",
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen_3_vl_32b_fp8_e4m3fn.safetensors",
+        "minimax_h3",
+        "default"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "PlatosKeyCalibrateCLIP",
+      "pos": [500, 140],
+      "size": [420, 380],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "donor_clip",
+          "type": "CLIP",
+          "link": 1
+        },
+        {
+          "name": "target_clip",
+          "type": "CLIP",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "patched_clip",
+          "type": "CLIP",
+          "links": [3],
+          "slot_index": 0
+        },
+        {
+          "name": "metrics_report",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 1
+        },
+        {
+          "name": "key_path",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 2
+        }
+      ],
+      "title": "Plato's Key Calibrate Text + Vision (W_vision)",
+      "properties": {
+        "Node name for S&R": "PlatosKeyCalibrateCLIP"
+      },
+      "widgets_values": [
+        400,
+        "all (EN+ZH+PT+ES+RU+JA)",
+        true,
+        "auto",
+        "ridge",
+        "auto",
+        "input (root)",
+        80,
+        "",
+        true
+      ]
+    },
+    {
+      "id": 4,
+      "type": "CLIPTextEncode",
+      "pos": [1000, 140],
+      "size": [360, 160],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": null,
+          "slot_index": 0
+        }
+      ],
+      "title": "Ready to Use (Text + <Picture 1> Vision Key)",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "<Picture 1> walks across a sunlit courtyard, turning toward the camera with a calm smile."
+      ]
+    },
+    {
+      "id": 5,
+      "type": "Note",
+      "pos": [80, 560],
+      "size": [840, 185],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "How to Use — Calibrate BOTH Text + Vision (W_vision) from an Image Folder",
+      "properties": {},
+      "widgets_values": [
+        "1. Put 16 to 300 diverse images (.jpg / .png / .webp) inside ComfyUI/input/ (or a subfolder like ComfyUI/input/my_vision_refs/).\n2. Select that folder in the 'vision_image_folder' dropdown on PlatosKeyCalibrateCLIP (no manual paths needed!).\n3. Press Queue Prompt! The node calibrates W_text on 400 multilingual prompts AND W_vision (with <0.5% sink filtering + Qwen/Gemma4 grid alignment) on your images, saving BOTH into ONE .safetensors key in ComfyUI/models/clip_projections/.\n4. Supports both Qwen VLMs (1:1 32px grid) and Gemma 4 VLMs (2D bilinear spatial alignment)!"
+      ],
+      "color": "#322",
+      "bgcolor": "#533"
+    }
+  ],
+  "links": [
+    [1, 1, 0, 3, 0, "CLIP"],
+    [2, 2, 0, 3, 1, "CLIP"],
+    [3, 3, 0, 4, 0, "CLIP"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}
