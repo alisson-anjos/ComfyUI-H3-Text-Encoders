@@ -21,7 +21,7 @@ All pre-calibrated `.safetensors` keys live on HuggingFace: [**`Alissonerdx/TE-P
 
 ![Plato's Key + Forced Qwen Segmentation + Bundled TE LoRA Architecture](showcase/H3_PlatosKey_v030_PK_LoRA_Diagram.png)
 
-> **Deep-Dive Docs, Unified Dataset & Example Workflows:** [`docs/CALIBRATE_ANY_CLIP.md`](docs/CALIBRATE_ANY_CLIP.md) (calibrate ANY local or HuggingFace LLM/VLM + `W_vision` in ComfyUI — even without 32B VRAM!) · [**`Alissonerdx/PlatosKey-Calibration-Dataset`**](https://huggingface.co/datasets/Alissonerdx/PlatosKey-Calibration-Dataset) (51.5K 25-language prompts + 600 real H3 vision ref scenes) · [**`workflows/`**](workflows/) (3 drag-and-drop calibration workflows) · [`docs/PK_LORA.md`](docs/PK_LORA.md) (how `pk_lora`, `W_vision` & `vis_lora` work) · [`CHAR_OVERLAP_V6.md`](CHAR_OVERLAP_V6.md) (how `charov` `A @ H` works) · [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md).
+> **Deep-Dive Docs, Unified Dataset & Example Workflows:** [`docs/CALIBRATE_ANY_CLIP.md`](docs/CALIBRATE_ANY_CLIP.md) (calibrate ANY local or HuggingFace LLM/VLM + `W_vision` in ComfyUI — even without 32B VRAM!) · [**`Alissonerdx/PlatosKey-H3-Calibration-Dataset`**](https://huggingface.co/datasets/Alissonerdx/PlatosKey-H3-Calibration-Dataset) (51.5K 25-language prompts + 600 real H3 vision ref scenes) · [**`workflows/`**](workflows/) (3 drag-and-drop calibration workflows) · [`docs/PK_LORA.md`](docs/PK_LORA.md) (how `pk_lora`, `W_vision` & `vis_lora` work) · [`CHAR_OVERLAP_V6.md`](CHAR_OVERLAP_V6.md) (how `charov` `A @ H` works) · [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md).
 
 ---
 

@@ -43,7 +43,7 @@ You can calibrate a drop-in **Plato's Key (`.safetensors`)** — including optio
 If both your donor and target are VLMs (e.g. Qwen 3.5 / 3.8 or Gemma 4 → MiniMax-H3 `Qwen3-VL-32B`):
 
 1. Point **`vision_image_folder`** to:
-   - **`hf:vision_refs`** — auto-downloads & caches **600 real H3 vision ref scenes (750 images, 26 MB)** from [**`Alissonerdx/PlatosKey-Calibration-Dataset`**](https://huggingface.co/datasets/Alissonerdx/PlatosKey-Calibration-Dataset), **OR**
+   - **`hf:vision_refs`** — auto-downloads & caches **600 real H3 vision ref scenes (750 images, 26 MB)** from [**`Alissonerdx/PlatosKey-H3-Calibration-Dataset`**](https://huggingface.co/datasets/Alissonerdx/PlatosKey-H3-Calibration-Dataset), **OR**
    - **Any local folder path on your PC** (e.g. `D:\datasets\my_refs` or `/home/user/refs`), **OR** a subfolder inside `ComfyUI/input/` (e.g. `input` or `my_vision_refs`), and set **`max_vision_images`** (default `80`).
 2. **Three folder layouts are supported automatically** (and can even be mixed in the same folder):
    ```text
@@ -65,7 +65,7 @@ If both your donor and target are VLMs (e.g. Qwen 3.5 / 3.8 or Gemma 4 → MiniM
 |---|---|---|
 | `target_clip` | *(optional)* | Target encoder (`CLIPLoader`). **Leave unconnected** to calibrate MiniMax-H3 directly from pre-cached `BF16` Layer-50 (`5120d`) targets in [**`zjwfufu/SMD-H3-T2VA-100K`**](https://huggingface.co/datasets/zjwfufu/SMD-H3-T2VA-100K) — **zero 32B VRAM needed!** |
 | `num_prompts` | `400`–`800` | Number of calibration prompts (`50`–`2000`). `400` takes ~1–2 min on consumer GPUs and already yields `93–98%+` cosine on same-tokenizer models. |
-| `languages` | `all (EN+ZH+PT+ES+RU+JA)` or `hf:all_25_languages (50k)` | Selects built-in 6-lang offline corpus, the 51.5K 25-language HF dataset ([`Alissonerdx/PlatosKey-Calibration-Dataset`](https://huggingface.co/datasets/Alissonerdx/PlatosKey-Calibration-Dataset)), or `custom_only`. |
+| `languages` | `all (EN+ZH+PT+ES+RU+JA)` or `hf:all_25_languages (50k)` | Selects built-in 6-lang offline corpus, the 51.5K 25-language HF dataset ([`Alissonerdx/PlatosKey-H3-Calibration-Dataset`](https://huggingface.co/datasets/Alissonerdx/PlatosKey-H3-Calibration-Dataset)), or `custom_only`. |
 | `hf_languages` | `""` or e.g. `ko, en, fr` | Comma-separated codes from 25 languages (`en,zh,es,pt,fr,de,ja,ko,ru,ar,hi,it,tr,pl,vi,th,id,nl,uk,sv,fa,he,cs,ro,ms` or `all`) downloaded on-demand (~300 KB/lang). |
 | `custom_prompts_file` | *(optional)* | Path to a `.txt` (1 prompt/line), `.jsonl`, or folder of `.txt` files in **any language or domain**. |
 | `multi_layer` | `True` | Extracts 5 well-spaced donor layers (including `layer 0` lexical embeddings) instead of only the final layer — significantly higher `R²` and sharper details. |

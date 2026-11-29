@@ -11,7 +11,7 @@ from __future__ import annotations
 import random
 from typing import List
 
-HF_CALIBRATION_DATASET = "Alissonerdx/PlatosKey-Calibration-Dataset"
+HF_CALIBRATION_DATASET = "Alissonerdx/PlatosKey-H3-Calibration-Dataset"
 HF_ALL_25_LANGS = [
     "en", "zh", "es", "pt", "fr", "de", "ja", "ko", "ru", "ar",
     "hi", "it", "tr", "pl", "vi", "th", "id", "nl", "uk", "sv",

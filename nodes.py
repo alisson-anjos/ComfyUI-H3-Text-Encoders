@@ -61,6 +61,7 @@ def _build_h3_vision_template(
     vis_imgs: List[Any] = []
     if ref_items:
         img_idx = 0
+        vid_idx = 0
         aud_idx = 0
         for item in ref_items:
             if not isinstance(item, dict):
@@ -70,6 +71,26 @@ def _build_h3_vision_template(
                 img_idx += 1
                 parts.append(f"<Picture {img_idx}>: {vis_marker}")
                 vis_imgs.append(item["data"])
+            elif itype == "video" and item.get("data") is not None:
+                vid_idx += 1
+                vdata = item["data"]
+                fps = float(item.get("fps", 2.0) or 2.0)
+                frames: List[Any] = []
+                if isinstance(vdata, torch.Tensor) and vdata.ndim == 4:
+                    # [F, H, W, C] -> sample 1 frame per ~0.5s (2 fps) block
+                    n_f = vdata.shape[0]
+                    stride = max(1, int(round(fps / 2.0))) if fps > 2.5 else 1
+                    frames = [vdata[fi : fi + 1] for fi in range(0, n_f, stride)]
+                elif isinstance(vdata, (list, tuple)):
+                    frames = [fr for fr in vdata if fr is not None]
+                else:
+                    frames = [vdata]
+                timestamps = item.get("timestamps")
+                parts.append(f"<Video {vid_idx}>: ")
+                for fi, fr in enumerate(frames):
+                    ts = float(timestamps[fi]) if (isinstance(timestamps, (list, tuple)) and fi < len(timestamps)) else (fi * 0.5)
+                    parts.append(f"<{ts:.1f} seconds>{vis_marker}")
+                    vis_imgs.append(fr)
             elif itype == "audio":
                 aud_idx += 1
                 parts.append(f"<Audio {aud_idx}>: ")
@@ -833,6 +854,9 @@ class PlatosKeyPatchCLIP:
 
         orig_tok = getattr(patched, "tokenize", None)
         prepended_bos = [False]
+        last_vis_is_gemma4 = [False]
+        last_vis_img_hw: List[List[Tuple[int, int]]] = [[]]
+        last_vis_forced_text: List[Optional[Tuple[int, List[int]]]] = [None]
         if orig_tok is not None:
             def _wrapped_tokenize(*args, **kwargs):
                 # 2. Match MiniMax-H3 / calibration prompt format:
@@ -845,10 +869,13 @@ class PlatosKeyPatchCLIP:
                 ref_items_in = kwargs.get("minimax_ref_items")
                 images_in = kwargs.get("images")
                 has_ref_visuals = bool(
-                    (isinstance(ref_items_in, list) and any(isinstance(it, dict) and it.get("type") == "image" and it.get("data") is not None for it in ref_items_in))
+                    (isinstance(ref_items_in, list) and any(isinstance(it, dict) and it.get("type") in ("image", "video") and it.get("data") is not None for it in ref_items_in))
                     or (isinstance(images_in, list) and any(im is not None for im in images_in))
                 )
                 last_vision_active[0] = False
+                last_vis_is_gemma4[0] = False
+                last_vis_img_hw[0] = []
+                last_vis_forced_text[0] = None
 
                 # VLM Vision path (v0.4.0+): if the key bundles `vision_R` and the donor supports `images=[...]`,
                 # route reference/keyframe images directly through the donor's native Vision Tower!
@@ -889,8 +916,41 @@ class PlatosKeyPatchCLIP:
                             kw_vis["images"] = vis_imgs
                             if is_gemma4_vis:
                                 kw_vis["skip_template"] = False
-                            res_vis = orig_tok(*args, **kw_vis)
+                            # Record (H, W) of each input image for Gemma 4 2D bilinear resampling to Qwen 32px grid
+                            hw_list: List[Tuple[int, int]] = []
+                            for im_v in vis_imgs:
+                                if isinstance(im_v, torch.Tensor) and im_v.ndim >= 3:
+                                    # ComfyUI image tensor is [B, H, W, C] or [H, W, C]
+                                    h_v, w_v = (int(im_v.shape[1]), int(im_v.shape[2])) if im_v.ndim == 4 else (int(im_v.shape[0]), int(im_v.shape[1]))
+                                    hw_list.append((h_v, w_v))
+                                elif hasattr(im_v, "size") and isinstance(im_v.size, tuple) and len(im_v.size) == 2:
+                                    hw_list.append((int(im_v.size[1]), int(im_v.size[0])))
+                                else:
+                                    hw_list.append((512, 512))
+
+                            # Bug 1 fix: preserve Forced Qwen-Segmentation on the text prompt even when vision is active!
+                            used_vis_forced = False
+                            if use_forced_seg and isinstance(prompt_txt, str) and prompt_txt and tok_obj is not None:
+                                donor_raw_v = _unwrap_donor_tokenizer(tok_obj)
+                                forced_v = _forced_qwen_encode(prompt_txt, donor_raw_v)
+                                if forced_v is not None:
+                                    d_seq_v, q_last_v = forced_v
+                                    # Tokenize ONLY the vision prefix (`""` as text) so image placeholders stay intact
+                                    args_empty = ("",) + args[1:] if args else ("",)
+                                    res_vis = orig_tok(*args_empty, **kw_vis)
+                                    if isinstance(res_vis, dict) and res_vis:
+                                        first_k = next(iter(res_vis.keys()))
+                                        if isinstance(res_vis[first_k], list) and res_vis[first_k] and isinstance(res_vis[first_k][0], list):
+                                            pfx_toks = list(res_vis[first_k][0])
+                                            pfx_len_no_bos = max(0, len(pfx_toks) - (1 if vis_has_bos else 0))
+                                            res_vis[first_k][0] = pfx_toks + [(int(gid), 1.0) for gid in d_seq_v]
+                                            last_vis_forced_text[0] = (pfx_len_no_bos, q_last_v)
+                                            used_vis_forced = True
+                            if not used_vis_forced:
+                                res_vis = orig_tok(*args, **kw_vis)
                             last_vision_active[0] = True
+                            last_vis_is_gemma4[0] = is_gemma4_vis
+                            last_vis_img_hw[0] = hw_list
                             last_forced_q_last[0] = None
                             prepended_bos[0] = vis_has_bos
                             return res_vis
@@ -1077,6 +1137,60 @@ class PlatosKeyPatchCLIP:
                                     vis_out = ((hv - v_dm_d) @ v_R_d) * s_val + v_tm_d
                                     txt_mapped = txt_mapped.clone()
                                     txt_mapped[:, vis_mask, :] = vis_out.to(dtype=txt_mapped.dtype, device=txt_mapped.device)
+
+                            # Bug 1 fix: apply Forced-Seg selection ONLY to the text prompt after the vision prefix
+                            if last_vis_forced_text[0] is not None:
+                                pfx_len, q_last_v = last_vis_forced_text[0]
+                                if pfx_len < txt_mapped.shape[1] and q_last_v:
+                                    text_part = txt_mapped[:, pfx_len:, :]
+                                    if text_part.shape[1] > max(q_last_v):
+                                        idx_t = torch.tensor(q_last_v, dtype=torch.long, device=txt_mapped.device)
+                                        txt_mapped = torch.cat([txt_mapped[:, :pfx_len, :], text_part.index_select(1, idx_t)], dim=1)
+                                        tags = torch.cat([tags[:pfx_len], torch.ones(len(q_last_v), dtype=torch.long)], dim=0)
+
+                            # Bug 2 fix: resample Gemma 4 vision blocks (48px grid) -> Qwen3-VL 32px grid via 2D bilinear interpolation!
+                            if last_vis_is_gemma4[0] and captured_embeds_info[0]:
+                                import math as _math
+                                img_es = [e for e in captured_embeds_info[0] if e.get("type") == "image"]
+                                hw_l = last_vis_img_hw[0]
+                                segs_t, segs_tag = [], []
+                                cur = 0
+                                did_resample = False
+                                for bi_e, e in enumerate(img_es):
+                                    s_e = e["index"] - bos_offset
+                                    sz_e = e["size"]
+                                    if s_e < cur or s_e + sz_e > txt_mapped.shape[1]:
+                                        continue
+                                    h_im, w_im = hw_l[bi_e] if bi_e < len(hw_l) else (512, 512)
+                                    # Gemma 4 grid (hg, wg) and target Qwen 32px grid (hq, wq)
+                                    hg = max(1, int(round(_math.sqrt(sz_e * h_im / max(w_im, 1)))))
+                                    while sz_e % hg != 0 and hg > 1:
+                                        hg -= 1
+                                    wg = sz_e // hg
+                                    sc_q = min(1.0, _math.sqrt((512 * 512) / max(h_im * w_im, 1))) if (h_im * w_im > 768 * 768) else 1.0
+                                    hq = max(1, int(round(h_im * sc_q / 32.0)))
+                                    wq = max(1, int(round(w_im * sc_q / 32.0)))
+                                    if (hg, wg) != (hq, wq) and hg * wg == sz_e:
+                                        if s_e > cur:
+                                            segs_t.append(txt_mapped[:, cur:s_e, :])
+                                            segs_tag.append(tags[cur:s_e])
+                                        g_blk = txt_mapped[:, s_e : s_e + sz_e, :].float()
+                                        g_2d = g_blk.reshape(g_blk.shape[0], hg, wg, -1).permute(0, 3, 1, 2)
+                                        q_2d = F.interpolate(g_2d, size=(hq, wq), mode="bilinear", align_corners=False)
+                                        q_blk = q_2d.permute(0, 2, 3, 1).reshape(g_blk.shape[0], hq * wq, -1).to(dtype=txt_mapped.dtype)
+                                        segs_t.append(q_blk)
+                                        segs_tag.append(torch.zeros(hq * wq, dtype=torch.long))
+                                        cur = s_e + sz_e
+                                        did_resample = True
+                                if did_resample:
+                                    if cur < txt_mapped.shape[1]:
+                                        segs_t.append(txt_mapped[:, cur:, :])
+                                        segs_tag.append(tags[cur:])
+                                    txt_mapped = torch.cat(segs_t, dim=1)
+                                    tags = torch.cat(segs_tag, dim=0)
+                                    if "attention_mask" in new_dict and isinstance(new_dict["attention_mask"], torch.Tensor):
+                                        new_dict["attention_mask"] = torch.ones((txt_mapped.shape[0], txt_mapped.shape[1]), dtype=new_dict["attention_mask"].dtype, device=new_dict["attention_mask"].device)
+
                             new_dict["minimax_token_tags"] = tags.unsqueeze(0)
                             mapped.append([txt_mapped, new_dict])
                     else:

@@ -26,7 +26,7 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
-from .calibration_corpus import HF_CALIBRATION_DATASET, LANGUAGE_PRESETS, build_calibration_prompts
+from .calibration_corpus import HF_ALL_25_LANGS, HF_CALIBRATION_DATASET, LANGUAGE_PRESETS, build_calibration_prompts
 
 try:
     import folder_paths  # type: ignore
@@ -85,7 +85,7 @@ def _get_calibration_cache_dir() -> Path:
 
 
 def _download_hf_vision_refs() -> Path:
-    """Download and extract `vision_refs_600.zip` from Alissonerdx/PlatosKey-Calibration-Dataset once."""
+    """Download and extract `vision_refs_600.zip` from Alissonerdx/PlatosKey-H3-Calibration-Dataset once."""
     import zipfile
     from huggingface_hub import hf_hub_download
 
@@ -102,6 +102,133 @@ def _download_hf_vision_refs() -> Path:
     with zipfile.ZipFile(zp, "r") as zf:
         zf.extractall(dest)
     return dest
+
+
+def _resolve_precached_lang_codes(languages: str, hf_languages: str) -> List[str]:
+    if hf_languages and hf_languages.strip():
+        raw = hf_languages.strip().lower()
+        if raw == "all":
+            return list(HF_ALL_25_LANGS)
+        codes = [c.strip() for c in raw.replace(";", ",").split(",") if c.strip() in HF_ALL_25_LANGS]
+        if codes:
+            return codes
+    if languages == "hf:all_25_languages (50k)":
+        return list(HF_ALL_25_LANGS)
+    preset_map = {
+        "all (EN+ZH+PT+ES+RU+JA)": ["en", "zh", "pt", "es", "ru", "ja"],
+        "en_zh (English + Chinese)": ["en", "zh"],
+        "en_only": ["en"],
+        "zh_only": ["zh"],
+        "pt_en (Portuguese + English)": ["pt", "en"],
+        "es_en (Spanish + English)": ["es", "en"],
+        "ru_en (Russian + English)": ["ru", "en"],
+        "ja_en (Japanese + English)": ["ja", "en"],
+    }
+    return preset_map.get(languages, ["en", "zh", "pt", "es", "ru", "ja"])
+
+
+def _load_hf_multilang_precached_targets(
+    num_prompts: int,
+    languages: str,
+    hf_languages: str = "",
+) -> Tuple[List[str], List[torch.Tensor], List[str]]:
+    """Load pre-computed Qwen3-VL-32B Layer-50 (5120d) targets for ANY of the 25 languages (zero 32B VRAM!)."""
+    from huggingface_hub import hf_hub_download
+    from safetensors.torch import load_file
+
+    codes = _resolve_precached_lang_codes(languages, hf_languages)
+    per_lang_cap = max(20, (int(num_prompts) + len(codes) - 1) // len(codes))
+    per_lang_items: List[List[Tuple[str, torch.Tensor]]] = []
+    used_codes: List[str] = []
+    print(
+        f"[Plato's Key Calibrate] target_clip not connected -> downloading pre-cached H3 32B targets for "
+        f"{len(codes)} language(s) ({','.join(codes)}) from {HF_CALIBRATION_DATASET} (zero 32B VRAM!)...",
+        flush=True,
+    )
+    for code in codes:
+        try:
+            rec_p = hf_hub_download(HF_CALIBRATION_DATASET, f"precached_h3_32b/text_{code}.jsonl", repo_type="dataset")
+            emb_p = hf_hub_download(HF_CALIBRATION_DATASET, f"precached_h3_32b/text_{code}.safetensors", repo_type="dataset")
+            sd = load_file(emb_p)
+            embeds = sd["prompt_embeds"]
+            items: List[Tuple[str, torch.Tensor]] = []
+            with open(rec_p, encoding="utf-8") as f:
+                for line in f:
+                    if len(items) >= per_lang_cap:
+                        break
+                    rec = json.loads(line)
+                    ptxt = (rec.get("prompt") or "").strip()
+                    ts, te = int(rec["token_start"]), int(rec["token_end"])
+                    if ptxt and te > ts:
+                        items.append((ptxt, embeds[ts:te].to(torch.float16).cpu()))
+            del sd, embeds
+            gc.collect()
+            if items:
+                per_lang_items.append(items)
+                used_codes.append(code)
+        except Exception as e:
+            print(f"[Plato's Key Calibrate] Pre-cached '{code}' unavailable ({e}), skipping.", flush=True)
+
+    prompts: List[str] = []
+    y_list: List[torch.Tensor] = []
+    if per_lang_items:
+        max_len = max(len(lst) for lst in per_lang_items)
+        for i in range(max_len):
+            for lst in per_lang_items:
+                if i < len(lst) and len(prompts) < num_prompts:
+                    prompts.append(lst[i][0])
+                    y_list.append(lst[i][1])
+    return prompts, y_list, used_codes
+
+
+def _load_hf_precached_vision_targets(max_images: int) -> Tuple[List[Dict[str, Any]], List[List[torch.Tensor]]]:
+    """Load pre-computed Qwen3-VL-32B Layer-50 vision blocks + matching images from HF_CALIBRATION_DATASET."""
+    from huggingface_hub import hf_hub_download
+    from safetensors.torch import load_file
+    from PIL import Image as _PILImage
+    import numpy as _np
+
+    vis_dir = _download_hf_vision_refs()
+    rec_p = hf_hub_download(HF_CALIBRATION_DATASET, "precached_h3_32b/vision_refs_250.jsonl", repo_type="dataset")
+    emb_p = hf_hub_download(HF_CALIBRATION_DATASET, "precached_h3_32b/vision_refs_250.safetensors", repo_type="dataset")
+    sd = load_file(emb_p)
+    v_emb = sd["vision_embeds"]
+
+    samples: List[Dict[str, Any]] = []
+    y_blocks_list: List[List[torch.Tensor]] = []
+    img_count = 0
+    with open(rec_p, encoding="utf-8") as f:
+        for line in f:
+            if img_count >= max_images:
+                break
+            rec = json.loads(line)
+            img_names = rec.get("images") or []
+            spans = rec.get("spans") or []
+            if len(img_names) != len(spans) or not img_names:
+                continue
+            pils, tensors, yblks = [], [], []
+            ok = True
+            for fn, (ts, te) in zip(img_names, spans):
+                ip = vis_dir / fn
+                if not ip.is_file():
+                    ok = False
+                    break
+                im = _PILImage.open(ip).convert("RGB")
+                w, h = im.size
+                sc = min(512.0 / max(w, h), 1.0)
+                nw, nh = max(64, int(round(w * sc / 32.0)) * 32), max(64, int(round(h * sc / 32.0)) * 32)
+                if (nw, nh) != (w, h):
+                    im = im.resize((nw, nh), _PILImage.Resampling.BICUBIC)
+                pils.append(im)
+                tensors.append(torch.from_numpy(_np.array(im, dtype=_np.float32) / 255.0).unsqueeze(0))
+                yblks.append(v_emb[int(ts) : int(te)].to(torch.float16).cpu())
+            if ok and pils:
+                samples.append({"prompt": rec["prompt"], "pils": pils, "tensors": tensors, "has_txt": True})
+                y_blocks_list.append(yblks)
+                img_count += len(pils)
+    del sd, v_emb
+    gc.collect()
+    return samples, y_blocks_list
 
 
 def _load_smd_h3_precached_targets(num_prompts: int) -> Tuple[List[str], List[torch.Tensor]]:
@@ -507,18 +634,18 @@ class PlatosKeyCalibrateCLIP:
                 "num_prompts": (
                     "INT",
                     {
-                        "default": 400,
+                        "default": 250,
                         "min": 50,
-                        "max": 2000,
+                        "max": 6250,
                         "step": 50,
-                        "tooltip": "Number of calibration prompts (400-800 recommended; 10% held out for validation metrics and optimal Ridge lambda selection).",
+                        "tooltip": "Number of calibration prompts (250 default for fast ~20s runs; up to 6250 to use all pre-cached multilingual prompts; 10% held out for validation).",
                     },
                 ),
                 "languages": (
                     LANGUAGE_PRESETS,
                     {
                         "default": "all (EN+ZH+PT+ES+RU+JA)",
-                        "tooltip": "Prompt corpus preset: built-in 6-lang offline corpus, 'hf:all_25_languages (50k)' (downloads from Alissonerdx/PlatosKey-Calibration-Dataset), or 'custom_only'.",
+                        "tooltip": "Prompt corpus preset: built-in 6-lang offline corpus, 'hf:all_25_languages (50k)' (downloads from Alissonerdx/PlatosKey-H3-Calibration-Dataset), or 'custom_only'.",
                     },
                 ),
                 "multi_layer": (
@@ -581,7 +708,7 @@ class PlatosKeyCalibrateCLIP:
                     {
                         "default": "",
                         "multiline": False,
-                        "tooltip": "Optional comma-separated language codes to download on-demand from Alissonerdx/PlatosKey-Calibration-Dataset (25 langs: en,zh,es,pt,fr,de,ja,ko,ru,ar,hi,it,tr,pl,vi,th,id,nl,uk,sv,fa,he,cs,ro,ms — or 'all').",
+                        "tooltip": "Optional comma-separated language codes to download on-demand from Alissonerdx/PlatosKey-H3-Calibration-Dataset (25 langs: en,zh,es,pt,fr,de,ja,ko,ru,ar,hi,it,tr,pl,vi,th,id,nl,uk,sv,fa,he,cs,ro,ms — or 'all').",
                     },
                 ),
                 "custom_prompts_file": (
@@ -613,6 +740,7 @@ class PlatosKeyCalibrateCLIP:
     RETURN_TYPES = ("CLIP", "STRING", "STRING")
     RETURN_NAMES = ("patched_clip", "metrics_report", "key_path")
     FUNCTION = "calibrate"
+    OUTPUT_NODE = True
     CATEGORY = "conditioning/platos_key"
 
     def calibrate(
@@ -645,10 +773,29 @@ class PlatosKeyCalibrateCLIP:
         y_list: List[torch.Tensor] = []
         y_offsets: List[Optional[List[Tuple[int, int]]]] = []
         if target_clip is None:
-            prompts, y_list = _load_smd_h3_precached_targets(int(num_prompts))
-            y_offsets = [None] * len(prompts)
-            target_label = "minimax_h3_32b_smd"
-            languages = "smd_h3_precached"
+            prompts, y_list, used_codes = _load_hf_multilang_precached_targets(
+                int(num_prompts), languages=languages, hf_languages=hf_languages
+            )
+            if len(prompts) < 20:
+                prompts, y_list = _load_smd_h3_precached_targets(int(num_prompts))
+                target_label = "minimax_h3_32b_smd"
+                languages = "smd_h3_precached"
+            else:
+                target_label = "minimax_h3_32b"
+                languages = f"precached({','.join(used_codes[:6])}{'...' if len(used_codes) > 6 else ''})"
+            # Compute Qwen3 target char offsets when available so cross-family donors (Gemma 4, etc.) use exact Char-Overlap A@H!
+            from .nodes import _get_qwen3_tokenizer
+            q3_tok = _get_qwen3_tokenizer()
+            if q3_tok is not None:
+                y_offsets = []
+                for p in prompts:
+                    try:
+                        enc_q = q3_tok(p, return_offsets_mapping=True, add_special_tokens=False)
+                        y_offsets.append([(int(s), int(e)) for s, e in enc_q["offset_mapping"]])
+                    except Exception:
+                        y_offsets.append(None)
+            else:
+                y_offsets = [None] * len(prompts)
         else:
             prompts = build_calibration_prompts(
                 num_prompts=int(num_prompts),
@@ -754,26 +901,35 @@ class PlatosKeyCalibrateCLIP:
         vis_report_line = ""
         vis_arch = ""
         vis_folder_str = (vision_image_folder or "").strip().strip('"').strip("'")
-        if vis_folder_str and vis_folder_str.lower() not in ("none", "none (text-only)") and target_clip is None:
-            vis_report_line = "Vision Key:  skipped (connect target_clip to calibrate W_vision; pre-cached SMD-H3 targets are text-only)\n"
+        use_precached_vis = (target_clip is None) and (vis_folder_str.lower() in ("hf:vision_refs", "hf:vision_refs_600"))
+        if vis_folder_str and vis_folder_str.lower() not in ("none", "none (text-only)") and target_clip is None and not use_precached_vis:
+            vis_report_line = "Vision Key:  skipped (connect target_clip for custom local image folders, or set vision_image_folder='hf:vision_refs' for zero-32B pre-cached vision!)\n"
         elif vis_folder_str and vis_folder_str.lower() not in ("none", "none (text-only)"):
-            inp_root = _get_input_dir()
-            if vis_folder_str.lower() in ("hf:vision_refs", "hf:vision_refs_600"):
-                img_folder = _download_hf_vision_refs()
-            elif vis_folder_str.lower() in ("input", "input (root)"):
-                img_folder = inp_root
+            if use_precached_vis:
+                vis_samples, y_vis_blocks = _load_hf_precached_vision_targets(int(max_vision_images))
+                n_vis_imgs = sum(len(s["tensors"]) for s in vis_samples)
+                n_paired_txt = n_vis_imgs
+                img_folder = _get_calibration_cache_dir() / "vision_refs_600"
             else:
-                cand_abs = Path(vis_folder_str).expanduser()
-                img_folder = cand_abs if cand_abs.is_dir() else (inp_root / vis_folder_str)
-            vis_samples, n_paired_txt, n_vis_imgs = _load_vision_samples(img_folder, int(max_vision_images))
+                inp_root = _get_input_dir()
+                if vis_folder_str.lower() in ("hf:vision_refs", "hf:vision_refs_600"):
+                    img_folder = _download_hf_vision_refs()
+                elif vis_folder_str.lower() in ("input", "input (root)"):
+                    img_folder = inp_root
+                else:
+                    cand_abs = Path(vis_folder_str).expanduser()
+                    img_folder = cand_abs if cand_abs.is_dir() else (inp_root / vis_folder_str)
+                vis_samples, n_paired_txt, n_vis_imgs = _load_vision_samples(img_folder, int(max_vision_images))
+                y_vis_blocks = []
             if n_vis_imgs >= 8 and len(vis_samples) >= 4:
                 print(
                     f"[Plato's Key Calibrate] Calibrating W_vision on {n_vis_imgs} images "
-                    f"({len(vis_samples)} samples, {n_paired_txt} paired .txt / {n_vis_imgs - n_paired_txt} fallback) from {img_folder}...",
+                    f"({len(vis_samples)} samples, {n_paired_txt} paired .txt / {n_vis_imgs - n_paired_txt} fallback, "
+                    f"{'pre-cached 32B' if use_precached_vis else 'live target'}) from {img_folder}...",
                     flush=True,
                 )
 
-                # Extract target vision tokens
+                # Extract target vision tokens (skip if already loaded from pre-cached 32B!)
                 def _hook_ei(csm_obj):
                     cap_ei = [[]]
                     hs = []
@@ -787,32 +943,33 @@ class PlatosKeyCalibrateCLIP:
                                 hs.append(m.register_forward_pre_hook(_pre, with_kwargs=True))
                     return cap_ei, hs
 
-                y_vis_blocks: List[Optional[List[torch.Tensor]]] = []
-                cap_t, hs_t = _hook_ei(getattr(target_clip, "cond_stage_model", None))
-                with torch.inference_mode():
-                    for sample in vis_samples:
-                        cap_t[0] = []
-                        t_list = sample["tensors"]
-                        t_tpl = "".join(
-                            f"<Picture {k+1}>: <|vision_start|><|image_pad|><|vision_end|>"
-                            for k in range(len(t_list))
-                        ) + "{}"
-                        toks_v = target_clip.tokenize(sample["prompt"], llama_template=t_tpl, images=t_list)
-                        c_v = target_clip.encode_from_tokens_scheduled(toks_v)[0][0]
-                        if c_v.ndim == 4:
-                            c_v = c_v[:, -1]
-                        ei_v = [e for e in cap_t[0] if e.get("type") == "image"]
-                        if len(ei_v) == len(t_list):
-                            blocks = [
-                                c_v[0, max(0, e["index"] - 1) : e["index"] + e["size"] + 1].to(torch.float16).cpu()
-                                for e in ei_v
-                            ]
-                            y_vis_blocks.append(blocks)
-                        else:
-                            y_vis_blocks.append(None)
-                for hk in hs_t:
-                    hk.remove()
-                _unload_vram()
+                if not use_precached_vis:
+                    y_vis_blocks = []
+                    cap_t, hs_t = _hook_ei(getattr(target_clip, "cond_stage_model", None))
+                    with torch.inference_mode():
+                        for sample in vis_samples:
+                            cap_t[0] = []
+                            t_list = sample["tensors"]
+                            t_tpl = "".join(
+                                f"<Picture {k+1}>: <|vision_start|><|image_pad|><|vision_end|>"
+                                for k in range(len(t_list))
+                            ) + "{}"
+                            toks_v = target_clip.tokenize(sample["prompt"], llama_template=t_tpl, images=t_list)
+                            c_v = target_clip.encode_from_tokens_scheduled(toks_v)[0][0]
+                            if c_v.ndim == 4:
+                                c_v = c_v[:, -1]
+                            ei_v = [e for e in cap_t[0] if e.get("type") == "image"]
+                            if len(ei_v) == len(t_list):
+                                blocks = [
+                                    c_v[0, max(0, e["index"] - 1) : e["index"] + e["size"] + 1].to(torch.float16).cpu()
+                                    for e in ei_v
+                                ]
+                                y_vis_blocks.append(blocks)
+                            else:
+                                y_vis_blocks.append(None)
+                    for hk in hs_t:
+                        hk.remove()
+                    _unload_vram()
 
                 # Detect Gemma 4 vs Qwen vision on donor
                 d_csm = getattr(donor_clip, "cond_stage_model", None)
@@ -883,6 +1040,7 @@ class PlatosKeyCalibrateCLIP:
                         Xv_tr, Yv_tr, Xv_va, Yv_va, method="ridge",
                         lambdas=(10.0, 100.0, 1000.0, 10000.0, 50000.0, 150000.0, 500000.0),
                     )
+                    v_mean_cos = float(F.cosine_similarity(tmv.float().expand_as(Yv_va.float()), Yv_va.float(), dim=-1).mean().item())
                     vis_tensors = {
                         "vision_R": Wv.to(torch.float16).contiguous(),
                         "vision_donor_mean": dmv.to(torch.float16).contiguous(),
@@ -890,7 +1048,7 @@ class PlatosKeyCalibrateCLIP:
                     }
                     vis_report_line = (
                         f"Vision Key:  W_vision ({vis_arch}, {n_vis_imgs} imgs: {n_paired_txt} paired .txt / {n_vis_imgs - n_paired_txt} fallback) "
-                        f"| Val Vision Cos={vcos*100:.2f}% | R²={vr2:.4f}\n"
+                        f"| Val Vision Cos={vcos*100:.2f}% (mean baseline={v_mean_cos*100:.2f}%) | R²={vr2:.4f}\n"
                     )
             else:
                 vis_report_line = f"Vision Key:  skipped (found {n_vis_imgs} images in '{vision_image_folder}'; need >= 8)\n"
@@ -972,4 +1130,7 @@ class PlatosKeyCalibrateCLIP:
                 apply_to_pooled=False,
                 inject_token0_sink=bool(inject_token0_sink),
             )
-        return (patched_clip, report, str(out_path))
+        return {
+            "ui": {"report": [report], "key_path": [str(out_path)]},
+            "result": (patched_clip, report, str(out_path)),
+        }
