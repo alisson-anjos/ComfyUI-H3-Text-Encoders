@@ -50,6 +50,18 @@ def _load_vision_proj(path: Path) -> Optional[Tuple[torch.Tensor, torch.Tensor, 
     return res
 
 
+def _load_vision_start_sink(path: Path) -> Optional[torch.Tensor]:
+    """Load optional `vision_start_sink` ([5120]) for `<|vision_start|>` sink restoration (Bug 5 fix)."""
+    try:
+        from safetensors import safe_open
+        with safe_open(str(path), framework="pt", device="cpu") as sf:
+            if "vision_start_sink" in sf.keys():
+                return sf.get_tensor("vision_start_sink").float().reshape(-1)
+    except Exception:
+        pass
+    return None
+
+
 def _build_h3_vision_template(
     ref_items: Optional[List[Dict[str, Any]]] = None,
     images: Optional[List[Any]] = None,
@@ -747,6 +759,7 @@ class PlatosKeyPatchCLIP:
         te_lora_pairs, te_lora_scale = _load_te_lora_pairs(key_path)
         vis_lora_pairs, vis_lora_scale = _load_vis_lora_pairs(key_path)
         vision_proj = _load_vision_proj(key_path)
+        vision_start_sink = _load_vision_start_sink(key_path)
         s_val = float(strength)
         p_val = bool(apply_to_pooled)
         sink_val = bool(inject_token0_sink)
@@ -1137,6 +1150,14 @@ class PlatosKeyPatchCLIP:
                                     vis_out = ((hv - v_dm_d) @ v_R_d) * s_val + v_tm_d
                                     txt_mapped = txt_mapped.clone()
                                     txt_mapped[:, vis_mask, :] = vis_out.to(dtype=txt_mapped.dtype, device=txt_mapped.device)
+                                    # Bug 5 fix: restore `<|vision_start|>` sink vector if saved in key
+                                    if vision_start_sink is not None and vision_start_sink.numel() == txt_mapped.shape[-1]:
+                                        vs_d = vision_start_sink.to(device=txt_mapped.device, dtype=txt_mapped.dtype)
+                                        for e_s in captured_embeds_info[0]:
+                                            if e_s.get("type") == "image":
+                                                pos_vs = e_s["index"] - bos_offset - 1
+                                                if 0 <= pos_vs < txt_mapped.shape[1]:
+                                                    txt_mapped[:, pos_vs, :] = vs_d
 
                             # Bug 1 fix: apply Forced-Seg selection ONLY to the text prompt after the vision prefix
                             if last_vis_forced_text[0] is not None:
@@ -1825,6 +1846,7 @@ class PlatosKeyHFTextEncoderLoader:
             te_lora_pairs, te_lora_scale = _load_te_lora_pairs(key_path)
             vis_lora_pairs, vis_lora_scale = _load_vis_lora_pairs(key_path)
             vision_proj = _load_vision_proj(key_path)
+        vision_start_sink = _load_vision_start_sink(key_path)
         clip = _HFPlatosKeyCLIP(
             model_id=resolved_model,
             key=key,

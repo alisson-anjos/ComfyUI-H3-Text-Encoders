@@ -356,10 +356,11 @@ def _load_prompts_from_file(path_str: str) -> List[str]:
     return out
 
 
-def _fetch_hf_language_prompts(lang_codes: List[str]) -> List[str]:
-    """Download per-language .txt files (~300 KB each) on demand from HF_CALIBRATION_DATASET."""
+def _fetch_hf_language_prompts(lang_codes: List[str], dataset_repo: str = HF_CALIBRATION_DATASET) -> List[str]:
+    """Download per-language .txt files (~300 KB each) on demand from a HuggingFace calibration dataset."""
     from huggingface_hub import hf_hub_download
 
+    repo = (dataset_repo or HF_CALIBRATION_DATASET).strip()
     valid_codes = [c.strip().lower() for c in lang_codes if c.strip().lower() in HF_ALL_25_LANGS]
     if not valid_codes:
         return []
@@ -367,7 +368,7 @@ def _fetch_hf_language_prompts(lang_codes: List[str]) -> List[str]:
     for code in valid_codes:
         try:
             fp = hf_hub_download(
-                repo_id=HF_CALIBRATION_DATASET,
+                repo_id=repo,
                 filename=f"text_multilingual/prompts_{code}.txt",
                 repo_type="dataset",
             )
@@ -376,7 +377,7 @@ def _fetch_hf_language_prompts(lang_codes: List[str]) -> List[str]:
             if lines:
                 per_lang.append(lines)
         except Exception as e:
-            print(f"[Plato's Key] Could not fetch HF prompts for '{code}': {e}", flush=True)
+            print(f"[Plato's Key] Could not fetch HF prompts for '{code}' from {repo}: {e}", flush=True)
     if not per_lang:
         return []
     # Interleave evenly across requested languages
@@ -396,6 +397,7 @@ def build_calibration_prompts(
     seed: int = 42,
     hf_languages: str = "",
     custom_prompts_file: str = "",
+    hf_dataset_repo: str = HF_CALIBRATION_DATASET,
 ) -> List[str]:
     """Return `num_prompts` diverse multilingual calibration prompts (deterministic by seed)."""
     rng = random.Random(seed)
@@ -430,7 +432,7 @@ def build_calibration_prompts(
         hf_codes = list(HF_ALL_25_LANGS)
 
     if hf_codes:
-        hf_pool = _fetch_hf_language_prompts(hf_codes)
+        hf_pool = _fetch_hf_language_prompts(hf_codes, dataset_repo=hf_dataset_repo)
         if hf_pool:
             rng.shuffle(hf_pool)
             seen_h = set(prompts)

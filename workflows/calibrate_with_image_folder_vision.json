@@ -101,7 +101,7 @@
         "Node name for S&R": "PlatosKeyCalibrateCLIP"
       },
       "widgets_values": [
-        400,
+        250,
         "all (EN+ZH+PT+ES+RU+JA)",
         true,
         "auto",
@@ -109,6 +109,7 @@
         "auto",
         "hf:vision_refs",
         80,
+        "Alissonerdx/PlatosKey-H3-Calibration-Dataset",
         "",
         "",
         "",
