@@ -1121,9 +1121,11 @@ class PlatosKeyCalibrateCLIP:
                             ok_v = yb_f.pow(2).mean(-1).sqrt() < 40.0
                             xb, yb_f = xb[ok_v].cpu(), yb_f[ok_v].cpu()
                             if idx_s < n_vval:
-                                x_vis_va.append(xb); y_vis_va.append(yb_f)
+                                x_vis_va.append(xb)
+                                y_vis_va.append(yb_f)
                             else:
-                                x_vis_tr.append(xb); y_vis_tr.append(yb_f)
+                                x_vis_tr.append(xb)
+                                y_vis_tr.append(yb_f)
                 for hk in hs_d:
                     hk.remove()
                 _unload_vram()

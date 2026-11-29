@@ -1,0 +1,5 @@
+# Not needed by the node at runtime: dev/calibration scripts, tests, README media, CI.
+scripts/
+tests/
+showcase/
+.github/
