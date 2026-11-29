@@ -562,7 +562,7 @@ class PlatosKeyApply:
         return {
             "required": {
                 "conditioning": ("CONDITIONING",),
-                "key_file": (["(none - raw unpatched)"] + discover_key_files(),),
+                "key_file": (discover_key_files(),),
                 "strength": (
                     "FLOAT",
                     {
@@ -575,14 +575,6 @@ class PlatosKeyApply:
                 ),
             },
             "optional": {
-                "key_path_override": (
-                    "STRING",
-                    {
-                        "default": "",
-                        "multiline": False,
-                        "tooltip": "Optional absolute path to a .safetensors Plato's Key file (overrides key_file dropdown).",
-                    },
-                ),
                 "apply_to_pooled": (
                     "BOOLEAN",
                     {
@@ -626,7 +618,7 @@ class PlatosKeyCLIPTextEncode:
             "required": {
                 "clip": ("CLIP",),
                 "text": ("STRING", {"multiline": True, "dynamicPrompts": True}),
-                "key_file": (["(none - raw unpatched)"] + discover_key_files(),),
+                "key_file": (discover_key_files(),),
                 "strength": (
                     "FLOAT",
                     {
@@ -638,7 +630,6 @@ class PlatosKeyCLIPTextEncode:
                 ),
             },
             "optional": {
-                "key_path_override": ("STRING", {"default": "", "multiline": False}),
                 "apply_to_pooled": ("BOOLEAN", {"default": False}),
             },
         }
@@ -699,14 +690,6 @@ class PlatosKeyPatchCLIP:
                 ),
             },
             "optional": {
-                "key_path_override": (
-                    "STRING",
-                    {
-                        "default": "",
-                        "multiline": False,
-                        "tooltip": "Optional absolute path to a .safetensors key outside ComfyUI/models/clip_projections/. Leave empty to use key_file.",
-                    },
-                ),
                 "apply_to_pooled": (
                     "BOOLEAN",
                     {
@@ -1573,8 +1556,64 @@ def resolve_hf_text_encoder(selection: str, hf_repo_id_override: str = "") -> st
     return sel
 
 
+def _validate_and_download_hf_repo(repo_id: str) -> str:
+    """Validate that a HuggingFace repo contains a usable transformers LLM/VLM (config + tokenizer + weights),
+    download it cleanly into `ComfyUI/models/text_encoders/<org>/<model>/` so it appears in the dropdown,
+    and return the local directory path."""
+    repo_id = repo_id.strip()
+    if repo_id.startswith("hf:"):
+        repo_id = repo_id[3:].strip()
+    parts = [p for p in repo_id.split("/") if p]
+    if len(parts) != 2:
+        raise ValueError(f"[Plato's Key] Invalid HuggingFace repo ID '{repo_id}'. Expected format: 'org/model-name'.")
+
+    roots = _text_encoder_roots()
+    base_dir = roots[0] if roots else (Path.cwd() / "models" / "text_encoders")
+    local_dir = base_dir / parts[0] / parts[1]
+    if (local_dir / "config.json").is_file() and (any(local_dir.glob("*.safetensors")) or any(local_dir.glob("*.bin"))):
+        return str(local_dir)
+
+    from huggingface_hub import HfApi, snapshot_download
+    api = HfApi()
+    try:
+        files = set(api.list_repo_files(repo_id, repo_type="model"))
+    except Exception as exc:
+        raise RuntimeError(
+            f"[Plato's Key] Could not access HuggingFace repo '{repo_id}'. "
+            f"Check the repo name or run `huggingface-cli login` if it is gated/private. Details: {exc}"
+        ) from exc
+
+    has_config = "config.json" in files
+    has_tok = any(
+        f in files or f.endswith(("tokenizer.json", "tokenizer.model", "spiece.model", "vocab.json"))
+        for f in files
+    )
+    has_weights = any(f.endswith((".safetensors", ".bin")) for f in files)
+    missing = []
+    if not has_config:
+        missing.append("config.json")
+    if not has_tok:
+        missing.append("tokenizer (tokenizer.json / tokenizer.model / vocab.json)")
+    if not has_weights:
+        missing.append("model weights (*.safetensors or *.bin)")
+    if missing:
+        raise ValueError(
+            f"[Plato's Key] HuggingFace repo '{repo_id}' is missing required transformers files: {', '.join(missing)}. "
+            "Make sure it is a full HuggingFace transformers LLM/VLM repo (not a single GGUF or diffusers-only repo)."
+        )
+
+    local_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[Plato's Key] Validated '{repo_id}' (config + tokenizer + weights OK). Downloading to {local_dir}...", flush=True)
+    snapshot_download(
+        repo_id=repo_id,
+        local_dir=str(local_dir),
+        ignore_patterns=["*.gguf", "*.msgpack", "*.h5", "*.ot", "original/*"],
+    )
+    return str(local_dir)
+
+
 class PlatosKeyHFTextEncoderLoader:
-    """Load ANY text encoder from ComfyUI's `text_encoders` dropdown or HuggingFace via `transformers` and wrap it with a calibrated Plato's Key."""
+    """Load ANY text encoder from ComfyUI's `text_encoders` dropdown or download & validate any HuggingFace LLM/VLM repo."""
 
     @classmethod
     def INPUT_TYPES(cls) -> Dict[str, Any]:
@@ -1583,7 +1622,7 @@ class PlatosKeyHFTextEncoderLoader:
                 "text_encoder": (
                     discover_hf_text_encoders(),
                     {
-                        "tooltip": "Select a model/folder from ComfyUI/models/text_encoders/ or an auto-download HuggingFace preset (hf:...).",
+                        "tooltip": "Select a local model/folder from ComfyUI/models/text_encoders/ or a HuggingFace preset (hf:...).",
                     },
                 ),
                 "key_file": (["(none - raw unpatched)"] + discover_key_files(),),
@@ -1598,15 +1637,14 @@ class PlatosKeyHFTextEncoderLoader:
                 ),
             },
             "optional": {
-                "hf_repo_id_override": (
+                "hf_download_repo": (
                     "STRING",
                     {
                         "default": "",
                         "multiline": False,
-                        "tooltip": "Optional: type any custom HuggingFace repo ID not listed in the dropdown.",
+                        "tooltip": "Optional: enter ANY HuggingFace repo ID (e.g. 'Qwen/Qwen3-8B') to validate (config+tokenizer+weights) and download straight into models/text_encoders/.",
                     },
                 ),
-                "key_path_override": ("STRING", {"default": "", "multiline": False}),
                 "inject_token0_sink": (
                     "BOOLEAN",
                     {
@@ -1629,11 +1667,18 @@ class PlatosKeyHFTextEncoderLoader:
         strength: float = 1.0,
         dtype: str = "bf16",
         offload_to_cpu: bool = True,
+        hf_download_repo: str = "",
         hf_repo_id_override: str = "",
         key_path_override: str = "",
         inject_token0_sink: bool = True,
     ) -> Tuple[Any]:
-        resolved_model = resolve_hf_text_encoder(text_encoder, hf_repo_id_override)
+        dl_repo = (hf_download_repo or hf_repo_id_override or "").strip()
+        if dl_repo:
+            resolved_model = _validate_and_download_hf_repo(dl_repo)
+        else:
+            resolved_model = resolve_hf_text_encoder(text_encoder, "")
+            if text_encoder.strip().startswith("hf:"):
+                resolved_model = _validate_and_download_hf_repo(resolved_model)
         is_raw = (key_file == "(none - raw unpatched)") and not (key_path_override and key_path_override.strip())
         if is_raw:
             key = None
