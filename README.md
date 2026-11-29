@@ -75,6 +75,7 @@ ComfyUI/models/
 3. **Wire in ComfyUI (`strength = 1.00`, `apply_to_pooled = False`):**
    - **Native ComfyUI encoders:** `Load CLIP` → **`Plato's Key Patch CLIP (H3 Plug & Play)`** → `MiniMax H3 Reference to Video` / `MiniMax H3 Image to Video`.
    - **Any HuggingFace model:** **`Plato's Key Load Any HF Text Encoder (H3)`** (`offload_to_cpu = True`) → `MiniMax H3 Reference to Video` / `MiniMax H3 Image to Video`.
+   - **Calibrate ANY CLIP on your own machine (`v0.5.0+`):** Load any `donor_clip` + `target_clip` → **`Plato's Key Calibrate Any CLIP (Auto)`** (built-in offline multilingual corpus across EN/ZH/PT/ES/RU/JA + custom prompts, auto multi-layer, auto `1:1` vs `Char-Overlap` detection, sequential VRAM offload, auto-saves to `models/clip_projections/`, outputs live `patched_clip` + `metrics_report` + `key_path`).
 
 ---
 

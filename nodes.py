@@ -1631,11 +1631,14 @@ class PlatosKeyHFTextEncoderLoader:
         return (clip,)
 
 
+from .calibrate_node import PlatosKeyCalibrateCLIP
+
 NODE_CLASS_MAPPINGS = {
     "PlatosKeyApply": PlatosKeyApply,
     "PlatosKeyCLIPTextEncode": PlatosKeyCLIPTextEncode,
     "PlatosKeyPatchCLIP": PlatosKeyPatchCLIP,
     "PlatosKeyHFTextEncoderLoader": PlatosKeyHFTextEncoderLoader,
+    "PlatosKeyCalibrateCLIP": PlatosKeyCalibrateCLIP,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1643,4 +1646,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "PlatosKeyCLIPTextEncode": "Plato's Key CLIP Text Encode",
     "PlatosKeyPatchCLIP": "Plato's Key Patch CLIP (H3 Plug & Play)",
     "PlatosKeyHFTextEncoderLoader": "Plato's Key Load Any HF Text Encoder (H3)",
+    "PlatosKeyCalibrateCLIP": "Plato's Key Calibrate Any CLIP (Auto)",
 }

@@ -273,6 +273,14 @@ class TestPlatosKey(unittest.TestCase):
         # Text module must NEVER be touched by vis_lora hooks!
         self.assertTrue(torch.allclose(out_t, base_t))
 
+    def test_calibration_corpus_and_auto_node(self) -> None:
+        from calibration_corpus import build_calibration_prompts, LANGUAGE_PRESETS
+        for preset in LANGUAGE_PRESETS:
+            ps = build_calibration_prompts(num_prompts=60, language_preset=preset)
+            self.assertEqual(len(ps), 60)
+            self.assertEqual(len(set(ps)), 60)
+        self.assertIn("PlatosKeyCalibrateCLIP", nodes_mod.NODE_CLASS_MAPPINGS)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
