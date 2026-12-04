@@ -93,9 +93,13 @@ Create `clip_projections/` if it does not exist, then press `R` in ComfyUI (or r
 | `text_lora_strength` | Multiplier for the bundled text encoder LoRA. |
 | `vision_lora_strength` | Multiplier for the bundled vision tower LoRA when encoding image references. |
 
+> **Adapter controls only affect keys with the matching bundled LoRA.** A projection-only key
+> ignores both controls. A key with only a text LoRA responds to `text_lora_strength` only.
+> `vision_lora_strength` requires a bundled vision LoRA and image references. A vision projection
+> (`W_vision`) alone does not include that LoRA.
+
 The default is `1.0` for all three. Adapter strength `0.0` disables the corresponding LoRA while
-keeping the projection active. A key without that adapter ignores its multiplier. Existing
-`.safetensors` keys work with these controls.
+keeping the projection active. Existing `.safetensors` keys work with these controls.
 
 ## Visual Showcases
 

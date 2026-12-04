@@ -719,7 +719,7 @@ def _adapter_strength_inputs() -> Dict[str, Any]:
             "min": 0.0,
             "max": 2.0,
             "step": 0.05,
-            "tooltip": f"Multiplier for the bundled {label} LoRA. 0 disables it; 1 uses its calibrated scale. Requires a key containing this adapter.",
+            "tooltip": f"Only affects Plato’s Keys that bundle a {label} LoRA. 0 disables that adapter. 1 uses its calibrated scale.",
         })
         for name, label in (("text", "text encoder"), ("vision", "vision tower"))
     }
