@@ -214,7 +214,7 @@ def _apply_te_lora_hooks(root_module: Any, lora_pairs: Dict[str, Tuple[torch.Ten
 
     @contextmanager
     def _ctx():
-        if not lora_pairs or root_module is None or not hasattr(root_module, "named_modules"):
+        if scale == 0.0 or not lora_pairs or root_module is None or not hasattr(root_module, "named_modules"):
             yield
             return
         skip_parts = ("vision_model", "audio_model", "visual", "vision_tower", "audio_tower")
@@ -297,7 +297,7 @@ def _apply_vis_lora_hooks(root_module: Any, vis_lora_pairs: Dict[str, Tuple[torc
 
     @contextmanager
     def _ctx():
-        if not vis_lora_pairs or root_module is None or not hasattr(root_module, "named_modules"):
+        if scale == 0.0 or not vis_lora_pairs or root_module is None or not hasattr(root_module, "named_modules"):
             yield
             return
         vis_parts = ("visual", "vision_model", "vision_tower", "multi_modal_projector")
@@ -712,6 +712,19 @@ class PlatosKeyCLIPTextEncode:
         return (mapped,)
 
 
+def _adapter_strength_inputs() -> Dict[str, Any]:
+    return {
+        f"{name}_lora_strength": ("FLOAT", {
+            "default": 1.0,
+            "min": 0.0,
+            "max": 2.0,
+            "step": 0.05,
+            "tooltip": f"Multiplier for the bundled {label} LoRA. 0 disables it; 1 uses its calibrated scale. Requires a key containing this adapter.",
+        })
+        for name, label in (("text", "text encoder"), ("vision", "vision tower"))
+    }
+
+
 class PlatosKeyPatchCLIP:
     """Wrap a ComfyUI CLIP object so downstream nodes (like MiniMaxH3ReferenceToVideo)
     automatically receive Plato's Key projected hidden states (e.g. 5120-dim H3 32B space)
@@ -749,6 +762,7 @@ class PlatosKeyPatchCLIP:
                         "tooltip": "Restore Qwen3-VL-32B's universal 20 KB Token-0 Attention Sink vector (ON by default). Eliminates clipped/unfinished first-word speech at the start of generated videos across all H3 keys.",
                     },
                 ),
+                **_adapter_strength_inputs(),
             },
         }
 
@@ -765,6 +779,8 @@ class PlatosKeyPatchCLIP:
         key_path_override: str = "",
         apply_to_pooled: bool = False,
         inject_token0_sink: bool = True,
+        text_lora_strength: float = 1.0,
+        vision_lora_strength: float = 1.0,
     ) -> Tuple[Any]:
         key_path = resolve_key_path(key_file, key_path_override)
         key = get_cached_key(key_path)
@@ -772,6 +788,8 @@ class PlatosKeyPatchCLIP:
         vis_lora_pairs, vis_lora_scale = _load_vis_lora_pairs(key_path)
         vision_proj = _load_vision_proj(key_path)
         vision_start_sink = _load_vision_start_sink(key_path)
+        te_lora_scale *= float(text_lora_strength)
+        vis_lora_scale *= float(vision_lora_strength)
         s_val = float(strength)
         p_val = bool(apply_to_pooled)
         sink_val = bool(inject_token0_sink)
@@ -1249,7 +1267,9 @@ class PlatosKeyPatchCLIP:
                     return orig_enc(*args, **kwargs)
                 in_proj[0] = True
                 try:
-                    with _override_extraction():
+                    csm = getattr(patched, "cond_stage_model", None)
+                    vl_pairs = vis_lora_pairs if last_vision_active[0] else {}
+                    with _override_extraction(), _apply_te_lora_hooks(csm, te_lora_pairs, te_lora_scale), _apply_vis_lora_hooks(csm, vl_pairs, vis_lora_scale):
                         out = orig_enc(*args, **kwargs)
                     if isinstance(out, dict) and "cond" in out:
                         out = dict(out)
@@ -1816,6 +1836,7 @@ class PlatosKeyHFTextEncoderLoader:
                         "tooltip": "Restore Qwen3-VL-32B's universal 20 KB Token-0 Attention Sink vector (ON by default). Eliminates clipped/unfinished first-word speech at the start of generated videos across all H3 keys.",
                     },
                 ),
+                **_adapter_strength_inputs(),
             },
         }
 
@@ -1835,6 +1856,8 @@ class PlatosKeyHFTextEncoderLoader:
         hf_repo_id_override: str = "",
         key_path_override: str = "",
         inject_token0_sink: bool = True,
+        text_lora_strength: float = 1.0,
+        vision_lora_strength: float = 1.0,
     ) -> Tuple[Any]:
         dl_repo = (hf_download_repo or hf_repo_id_override or "").strip()
         if dl_repo:
@@ -1868,11 +1891,11 @@ class PlatosKeyHFTextEncoderLoader:
             dtype_str=dtype,
             offload_to_cpu=bool(offload_to_cpu),
             te_lora_pairs=te_lora_pairs,
-            te_lora_scale=te_lora_scale,
+            te_lora_scale=te_lora_scale * float(text_lora_strength),
             inject_token0_sink=bool(inject_token0_sink),
             vision_proj=vision_proj,
             vis_lora_pairs=vis_lora_pairs,
-            vis_lora_scale=vis_lora_scale,
+            vis_lora_scale=vis_lora_scale * float(vision_lora_strength),
         )
         return (clip,)
 

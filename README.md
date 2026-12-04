@@ -82,6 +82,21 @@ Create `clip_projections/` if it does not exist, then press `R` in ComfyUI (or r
 
 ---
 
+
+### Projection and adapter strength
+
+**Plato’s Key Patch CLIP** and **Plato’s Key HF Text Encoder Loader** expose three independent controls:
+
+| Control | Effect |
+| --- | --- |
+| `strength` | Calibrated projection for text and visual tokens. Cross-dimension keys still emit the target width at zero strength. |
+| `text_lora_strength` | Multiplier for the bundled text encoder LoRA. |
+| `vision_lora_strength` | Multiplier for the bundled vision tower LoRA when encoding image references. |
+
+The default is `1.0` for all three. Adapter strength `0.0` disables the corresponding LoRA while
+keeping the projection active. A key without that adapter ignores its multiplier. Existing
+`.safetensors` keys work with these controls.
+
 ## Visual Showcases
 
 ### Explainer & 3-Way Comparison

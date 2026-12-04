@@ -273,6 +273,57 @@ class TestPlatosKey(unittest.TestCase):
         # Text module must NEVER be touched by vis_lora hooks!
         self.assertTrue(torch.allclose(out_t, base_t))
 
+    def test_patch_clip_scales_text_adapter_independently_of_projection(self) -> None:
+        from unittest.mock import patch
+
+        class Donor:
+            def __init__(self):
+                self.cond_stage_model = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False))
+                self.cond_stage_model[0].weight.data.copy_(torch.eye(2))
+
+            def encode_from_tokens(self, x):
+                return {"cond": self.cond_stage_model(x)}
+
+            def encode_from_tokens_scheduled(self, x):
+                return [[self.encode_from_tokens(x)["cond"], {}]]
+
+        values = torch.tensor([[[1., 2.], [3., 4.]]])
+        key = fit_platos_key(torch.eye(2), torch.eye(2))
+        pairs = {"0": (torch.eye(2), torch.eye(2))}
+        with (
+            patch.object(nodes_mod, "resolve_key_path", return_value=Path("test.safetensors")),
+            patch.object(nodes_mod, "get_cached_key", return_value=key),
+            patch.object(nodes_mod, "_load_te_lora_pairs", return_value=(pairs, 0.5)),
+            patch.object(nodes_mod, "_load_vis_lora_pairs", return_value=({}, 1.0)),
+            patch.object(nodes_mod, "_load_vision_proj", return_value=None),
+            patch.object(nodes_mod, "_load_vision_start_sink", return_value=None),
+        ):
+            for multiplier in (0., 0.5, 1.):
+                clip, = nodes_mod.PlatosKeyPatchCLIP().patch(
+                    Donor(), "key", strength=0.75, text_lora_strength=multiplier, inject_token0_sink=False,
+                )
+                expected = nodes_mod.apply_platos_key(values * (1. + 0.5 * multiplier), key, strength=0.75)
+                torch.testing.assert_close(clip.encode_from_tokens(values)["cond"], expected)
+                torch.testing.assert_close(clip.encode_from_tokens_scheduled(values)[0][0], expected)
+                self.assertFalse(clip.cond_stage_model[0]._forward_hooks)
+
+    def test_hf_loader_keeps_separate_scales_when_cloned(self) -> None:
+        from unittest.mock import patch
+
+        with (
+            patch.object(nodes_mod, "resolve_hf_text_encoder", return_value="example/local"),
+            patch.object(nodes_mod, "resolve_key_path", return_value=Path("test.safetensors")),
+            patch.object(nodes_mod, "get_cached_key", return_value=None),
+            patch.object(nodes_mod, "_load_te_lora_pairs", return_value=({}, 0.5)),
+            patch.object(nodes_mod, "_load_vis_lora_pairs", return_value=({}, 0.25)),
+            patch.object(nodes_mod, "_load_vision_proj", return_value=None),
+        ):
+            clip, = nodes_mod.PlatosKeyHFTextEncoderLoader().load(
+                "example/local", "key", strength=0.9, text_lora_strength=0., vision_lora_strength=1.5,
+            )
+        clone = clip.clone()
+        self.assertEqual((clone.strength, clone.te_lora_scale, clone.vis_lora_scale), (0.9, 0., 0.375))
+
     def test_calibration_corpus_and_auto_node(self) -> None:
         from calibration_corpus import build_calibration_prompts, LANGUAGE_PRESETS
         for preset in LANGUAGE_PRESETS:
