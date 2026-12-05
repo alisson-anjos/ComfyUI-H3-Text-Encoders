@@ -816,6 +816,9 @@ class LazyShardedHostEmbedding(nn.Module):
         self._global_scale: Optional[torch.Tensor] = None
         self._handle = None
         self._cached_shards: Dict[int, Tuple[Any, Any]] = {}
+        self._header_info: Dict[str, Tuple[int, int, str, List[int]]] = {}
+        self._data_base: int = 0
+        self._bin_file = None
 
     def bind_file(
         self,
@@ -828,6 +831,20 @@ class LazyShardedHostEmbedding(nn.Module):
         self._shard_keys = list(shard_keys)
         self._global_scale_key = global_scale_key
         self._global_scale = None
+        with open(self._path, "rb") as f:
+            hdr_len = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hdr_len))
+            self._data_base = 8 + hdr_len
+            for wk, sk in self._shard_keys:
+                for k in (wk, sk):
+                    if k and k in hdr:
+                        e = hdr[k]
+                        self._header_info[k] = (
+                            self._data_base + int(e["data_offsets"][0]),
+                            self._data_base + int(e["data_offsets"][1]),
+                            e["dtype"],
+                            e["shape"],
+                        )
 
     def _close(self) -> None:
         try:
@@ -841,6 +858,41 @@ class LazyShardedHostEmbedding(nn.Module):
             except Exception:
                 pass
             object.__setattr__(self, "_handle", None)
+        bf = self.__dict__.get("_bin_file")
+        if bf is not None:
+            try:
+                bf.close()
+            except Exception:
+                pass
+            object.__setattr__(self, "_bin_file", None)
+
+    def _read_rows_direct(self, key: str, unique_rows: np.ndarray) -> torch.Tensor:
+        """Fast direct seek+read for specific rows on Windows (avoids mmap commit limit & safetensors slice overhead)."""
+        start_off, _, dtype_str, shape = self._header_info[key]
+        dtype_map = {
+            "I8": (torch.int8, 1),
+            "U8": (torch.uint8, 1),
+            "F8_E4M3": (torch.float8_e4m3fn, 1),
+            "F8_E5M2": (torch.float8_e5m2, 1),
+            "BF16": (torch.bfloat16, 2),
+            "F16": (torch.float16, 2),
+            "F32": (torch.float32, 4),
+        }
+        tdtype, elem_size = dtype_map[dtype_str]
+        cols = int(shape[1]) if len(shape) > 1 else 1
+        row_bytes = cols * elem_size
+        if self._bin_file is None:
+            self._bin_file = open(self._path, "rb", buffering=0)
+        buf = bytearray(len(unique_rows) * row_bytes)
+        mv = memoryview(buf)
+        bf = self._bin_file
+        for i, r in enumerate(unique_rows.tolist()):
+            bf.seek(start_off + r * row_bytes)
+            n = bf.readinto(mv[i * row_bytes : (i + 1) * row_bytes])
+            if n != row_bytes:
+                raise IOError(f"Short read on {key} row {r}: got {n}/{row_bytes} bytes")
+        raw = torch.frombuffer(buf, dtype=torch.uint8).view(tdtype)
+        return raw.reshape(len(unique_rows), cols) if len(shape) > 1 else raw.reshape(len(unique_rows))
 
     def __del__(self):
         self._close()
@@ -888,9 +940,32 @@ class LazyShardedHostEmbedding(nn.Module):
             global_scale = self._global_scale
 
         for s in np.unique(shard_ids):
+            try:
+                import comfy.model_management as _mm
+                _mm.throw_exception_if_processing_interrupted()
+            except ImportError:
+                pass
             s_int = int(s)
             mask = shard_ids == s_int
             local_idx = flat_idx[mask] - int(offsets_arr[s_int])
+            w_key, sc_key = self._shard_keys[s_int]
+
+            if sys.platform == "win32" and w_key in self._header_info:
+                unique_rows, inverse = np.unique(local_idx, return_inverse=True)
+                rows_f = self._read_rows_direct(w_key, unique_rows).float()
+                if sc_key is not None and sc_key in self._header_info:
+                    sc_shape = self._header_info[sc_key][3]
+                    if not sc_shape or tuple(sc_shape) == (1,):
+                        sc = handle.get_tensor(sc_key).float()
+                    else:
+                        sc = self._read_rows_direct(sc_key, unique_rows).float().reshape(-1, 1)
+                    rows_f = rows_f * sc
+                elif global_scale is not None:
+                    rows_f = rows_f * global_scale
+                rows_out = rows_f[torch.from_numpy(inverse).long()].to(target_dtype)
+                out[torch.from_numpy(mask)] = rows_out
+                continue
+
             w_obj, sc_obj = self._get_shard(s_int)
 
             if isinstance(w_obj, torch.Tensor):
@@ -1165,8 +1240,20 @@ class Qwen4Transformer(nn.Module):
             mixed, _ = self.hyper_connection_mixer.pre_mix(hc)
             return mixed
 
+        pbar = None
+        try:
+            import comfy.utils
+            pbar = comfy.utils.ProgressBar(max_want)
+        except Exception:
+            pbar = None
+
         collected: Dict[int, torch.Tensor] = {}
         for i, layer in enumerate(self.layers):
+            try:
+                import comfy.model_management as _mm
+                _mm.throw_exception_if_processing_interrupted()
+            except ImportError:
+                pass
             if i in want:
                 collected[i] = h_emb if i == 0 else _collapse(res_hc)
             if i >= max_want:
@@ -1179,6 +1266,8 @@ class Qwen4Transformer(nn.Module):
                 position_ids=position_ids,
                 input_ids=input_ids,
             )
+            if pbar is not None:
+                pbar.update(1)
 
         if num_layers in want:
             out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
