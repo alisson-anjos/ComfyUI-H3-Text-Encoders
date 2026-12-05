@@ -830,13 +830,17 @@ class LazyShardedHostEmbedding(nn.Module):
         self._global_scale = None
 
     def _close(self) -> None:
-        self._cached_shards.clear()
-        if self._handle is not None:
+        try:
+            self._cached_shards.clear()
+        except Exception:
+            pass
+        h = self.__dict__.get("_handle")
+        if h is not None:
             try:
-                self._handle.__exit__(None, None, None)
+                h.__exit__(None, None, None)
             except Exception:
                 pass
-            self._handle = None
+            object.__setattr__(self, "_handle", None)
 
     def __del__(self):
         self._close()

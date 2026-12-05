@@ -1347,11 +1347,13 @@ class _HFPlatosKeyCLIP:
         quantized_file: Optional[str] = None,
         encoder_device: str = "auto",
         packed_experts: bool = False,
+        unload_after_encode: bool = False,
     ):
         self.model_id = model_id
         self.quantized_file = quantized_file
         self.encoder_device = encoder_device
         self.packed_experts = packed_experts
+        self.unload_after_encode = bool(unload_after_encode)
         self.key = key
         self.strength = float(strength)
         self.dtype_str = dtype_str
@@ -1392,6 +1394,7 @@ class _HFPlatosKeyCLIP:
             quantized_file=self.quantized_file,
             encoder_device=self.encoder_device,
             packed_experts=self.packed_experts,
+            unload_after_encode=self.unload_after_encode,
         )
         c._tok = self._tok
         c._proc = self._proc
@@ -1760,9 +1763,7 @@ class _HFPlatosKeyCLIP:
                         out_c = [[txt_mapped, meta]]
                         return _inject_h3_token0_sink(out_c, self.key.d_target, strength=self.strength) if self.inject_token0_sink else out_c
                     finally:
-                        if self.offload_to_cpu and device.type == "cuda":
-                            self._model.to("cpu")
-                            torch.cuda.empty_cache()
+                        self._release_memory(device)
 
         self._backbone.to(device)
         try:
@@ -1854,9 +1855,27 @@ class _HFPlatosKeyCLIP:
                 cond_out = _resample_char_overlap_cond(cond_out, text, donor_offs)
             return _inject_h3_token0_sink(cond_out, self.key.d_target, strength=self.strength) if self.inject_token0_sink else cond_out
         finally:
-            if self.offload_to_cpu and device.type == "cuda":
+            self._release_memory(device)
+
+    def _release_memory(self, device: torch.device) -> None:
+        if self.unload_after_encode:
+            self._model = None
+            self._backbone = None
+            import gc
+            gc.collect()
+        elif self.offload_to_cpu and device.type == "cuda":
+            if self._model is not None:
+                self._model.to("cpu")
+            elif self._backbone is not None:
                 self._backbone.to("cpu")
+        if device.type == "cuda" or self.unload_after_encode:
+            if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            try:
+                import comfy.model_management as mm
+                mm.soft_empty_cache()
+            except Exception:
+                pass
 
     def encode_from_tokens(self, tokens, return_pooled=False, return_dict=False, **kwargs):
         cond_list = self.encode_from_tokens_scheduled(tokens)
@@ -2069,6 +2088,10 @@ class PlatosKeyHFTextEncoderLoader:
                     "default": "auto",
                     "tooltip": "Auto uses CUDA when available. CPU encodes text and reference images in system RAM without using GPU VRAM for the encoder.",
                 }),
+                "unload_after_encode": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Completely unload the text encoder from both VRAM and system RAM after encoding (useful on 32 GB RAM systems; reloads from disk on the next prompt).",
+                }),
                 "packed_experts": ("BOOLEAN", {
                     "default": False,
                     "tooltip": "Experimental CUDA path for compatible Qwen4 W4A8 expert weights. Uses quantized matrix multiplication when supported.",
@@ -2121,6 +2144,7 @@ class PlatosKeyHFTextEncoderLoader:
         base_model_repo: str = "",
         encoder_device: str = "auto",
         packed_experts: bool = False,
+        unload_after_encode: bool = False,
     ) -> Tuple[Any]:
         dl_repo = (hf_download_repo or hf_repo_id_override or "").strip()
         quantized_file = None
@@ -2180,6 +2204,7 @@ class PlatosKeyHFTextEncoderLoader:
             quantized_file=quantized_file,
             encoder_device=encoder_device,
             packed_experts=packed_experts,
+            unload_after_encode=unload_after_encode,
         )
         return (clip,)
 
