@@ -1345,9 +1345,11 @@ class _HFPlatosKeyCLIP:
         vis_lora_pairs: Optional[Dict[str, Tuple[torch.Tensor, torch.Tensor]]] = None,
         vis_lora_scale: float = 1.0,
         quantized_file: Optional[str] = None,
+        encoder_device: str = "auto",
     ):
         self.model_id = model_id
         self.quantized_file = quantized_file
+        self.encoder_device = encoder_device
         self.key = key
         self.strength = float(strength)
         self.dtype_str = dtype_str
@@ -1385,6 +1387,7 @@ class _HFPlatosKeyCLIP:
             vis_lora_pairs=self.vis_lora_pairs,
             vis_lora_scale=self.vis_lora_scale,
             quantized_file=self.quantized_file,
+            encoder_device=self.encoder_device,
         )
         c._tok = self._tok
         c._proc = self._proc
@@ -1531,7 +1534,7 @@ class _HFPlatosKeyCLIP:
         images_in = tokens.get("images") if isinstance(tokens, dict) else None
         pic_lbl = tokens.get("picture_label", "<Picture %d>: ") if isinstance(tokens, dict) else "<Picture %d>: "
         self._ensure_loaded()
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device("cuda" if self.encoder_device == "auto" and torch.cuda.is_available() else "cpu")
 
         # VLM Vision path for HuggingFace models (Gemma 4 26B-A4B, Inkling-2-Mini, Qwen 3.5 0.8B)
         has_ref_visuals = bool(
@@ -1945,6 +1948,10 @@ class PlatosKeyHFTextEncoderLoader:
                 ),
             },
             "optional": {
+                "encoder_device": (["auto", "cpu"], {
+                    "default": "auto",
+                    "tooltip": "Auto uses CUDA when available. CPU encodes text and reference images in system RAM without using GPU VRAM for the encoder.",
+                }),
                 "hf_download_repo": (
                     "STRING",
                     {
@@ -1991,6 +1998,7 @@ class PlatosKeyHFTextEncoderLoader:
         text_lora_strength: float = 1.0,
         vision_lora_strength: float = 1.0,
         base_model_repo: str = "",
+        encoder_device: str = "auto",
     ) -> Tuple[Any]:
         dl_repo = (hf_download_repo or hf_repo_id_override or "").strip()
         quantized_file = None
@@ -2042,6 +2050,7 @@ class PlatosKeyHFTextEncoderLoader:
             vis_lora_pairs=vis_lora_pairs,
             vis_lora_scale=vis_lora_scale * float(vision_lora_strength),
             quantized_file=quantized_file,
+            encoder_device=encoder_device,
         )
         return (clip,)
 

@@ -130,7 +130,11 @@ dropdown when its metadata names the model it came from; otherwise set `base_mod
 - The configuration and tokenizer of that model are downloaded once (no weights) into a hidden folder next to the file.
 - Quantized matrices stay packed and are expanded layer by layer while encoding; in a mixture of experts only the
   experts the router picks. Qwen4-35B-A3B W4A8 encodes in about 21 GB of VRAM; tables over 1 GB (its n-gram table)
-  stay in RAM. `offload_to_cpu` still frees the VRAM after encoding.
+  stay on the CPU. Sharded int8 and floating-point tables serve the requested rows directly without concatenating
+  the full table into a second allocation.
+- Set `encoder_device` to `cpu` to run text and reference-image encoding in system RAM without using GPU VRAM for
+  the encoder. This can take considerably longer than CUDA. The H3 sampler still uses its own device.
+  With `encoder_device = auto`, `offload_to_cpu` moves the encoder back to RAM after encoding on CUDA.
 - Decoding uses comfy-kitchen (installed with ComfyUI).
 - Qwen4 needs transformers from source until a release supports it:
   `pip install -U git+https://github.com/huggingface/transformers` (and `flash-linear-attention` for speed).

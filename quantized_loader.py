@@ -18,9 +18,9 @@ The packed formats are decoded with comfy-kitchen, which ComfyUI installs.
 from __future__ import annotations
 
 import json
-import os
 import re
 import struct
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -29,6 +29,7 @@ from torch import nn
 
 _GROUPED = {"w3a8_int8", "asym_w4a8_int8", "w5a8_int8", "w6a8_int8"}
 _SIDES = ("weight_scale", "weight_s_rel", "weight_s_channel", "weight_codebook", "pre_quant_scale")
+_FLOAT8 = (torch.float8_e4m3fn, torch.float8_e5m2)
 _LARGE_TABLE = 1 << 30  # bytes
 _SHARD = re.compile(r"^(?P<table>.*)\.shard_(?P<index>\d+)\.weight$")
 _PER_EXPERT = re.compile(r"^(?P<bank>.*\.experts)\.(?P<expert>\d+)\.(?P<piece>gate_proj|up_proj|down_proj)\.weight$")
@@ -68,8 +69,7 @@ def base_model(path: Path) -> Optional[str]:
 
 
 def config_folder(path: Path, repo_id: str) -> Path:
-    """A folder transformers can load: ``repo_id``'s configuration and tokenizer files (no weights, no code),
-    with ``model.safetensors`` linking to the single file. Made once, next to the file (hidden)."""
+    """Fetch only the configuration and tokenizer needed to open the local checkpoint."""
     from huggingface_hub import snapshot_download
 
     path = Path(path).resolve()
@@ -78,19 +78,6 @@ def config_folder(path: Path, repo_id: str) -> Path:
     if not (folder / "config.json").is_file():
         snapshot_download(repo_id=repo_id, local_dir=str(folder), allow_patterns=_CONFIG_FILES,
                           ignore_patterns=_NOT_CONFIG)
-    for stale in folder.glob("*.safetensors.index.json"):
-        stale.unlink()
-    link = folder / "model.safetensors"
-    if not link.exists():
-        try:
-            os.symlink(path, link)
-        except OSError:  # Windows without symlink rights: a hard link (same drive) costs no space either
-            try:
-                os.link(path, link)
-            except OSError as exc:
-                raise RuntimeError(
-                    f"[H3 Text Encoders] Could not link {path.name} into {folder}: enable symlinks (Windows developer mode) "
-                    "or keep the file on the same drive as ComfyUI's models folder.") from exc
     return folder
 
 
@@ -190,14 +177,31 @@ def _quantized_layers(path: Path) -> Dict[str, Optional[dict]]:
     return layers
 
 
+def _dense_tables(header, layers):
+    """Large floating-point tables bypass Transformers' shard concatenation."""
+    groups = {}
+    for key, entry in header.items():
+        shard = _SHARD.match(key)
+        if shard and _layer_of(key, layers) is None and entry["dtype"] in {"BF16", "F16", "F32", "F8_E4M3", "F8_E5M2"}:
+            groups.setdefault(shard["table"], []).append(key)
+    return {
+        key
+        for keys in groups.values()
+        if sum(header[key]["data_offsets"][1] - header[key]["data_offsets"][0] for key in keys) > _LARGE_TABLE
+        for key in keys
+    }
+
+
 def filled_parameters(params: Dict[str, nn.Parameter], path: Path) -> set:
     """Names of the parameters :func:`hold` writes, so the loader need not initialise them first."""
     header, _ = read_header(path)
     layers = _quantized_layers(path)
+    dense_tables = _dense_tables(header, layers)
     found = set()
     for key, entry in header.items():
         layer = _layer_of(key, layers)
-        if layer is None or key.endswith(".comfy_quant") or key[len(layer):].lstrip(".") in _SIDES:
+        if key not in dense_tables and (layer is None or key.endswith(".comfy_quant")
+                                        or key[len(layer):].lstrip(".") in _SIDES):
             continue
         hit = _target(params, key, int(entry["shape"][0]))
         if hit is not None:
@@ -208,7 +212,7 @@ def filled_parameters(params: Dict[str, nn.Parameter], path: Path) -> set:
 # ------------------------------------------------------------------------------------------------ holding
 
 
-def hold(model: nn.Module, path: Path) -> int:
+def hold(model: nn.Module, path: Path, source=None) -> int:
     """Keep the packed matrices of ``path`` in ``model``, expanded only while their module runs. Returns how many."""
     from safetensors import safe_open
 
@@ -218,26 +222,37 @@ def hold(model: nn.Module, path: Path) -> int:
         for leaf, _ in module.named_parameters(recurse=False):
             owners[f"{module_name}.{leaf}" if module_name else leaf] = (module, leaf)
     layers = _quantized_layers(path)
+    header, _ = read_header(path)
+    dense_tables = _dense_tables(header, layers)
     entries: Dict[str, List[Tuple[tuple, str, dict]]] = {}  # parameter -> [(part, key, description)]
-    with safe_open(str(path), framework="pt", device="cpu") as handle:
+    source_context = nullcontext(source) if source is not None else safe_open(str(path), framework="pt", device="cpu")
+    with source_context as handle:
         metadata_layers = layers
         for key in handle.keys():
             layer = _layer_of(key, layers)
-            if layer is None or key.endswith(".comfy_quant") or key[len(layer):].lstrip(".") in _SIDES:
+            if key not in dense_tables and (layer is None or key.endswith(".comfy_quant")
+                                            or key[len(layer):].lstrip(".") in _SIDES):
                 continue
             hit = _target(params, key, int(handle.get_slice(key).get_shape()[0]))
             if hit is None:
                 raise RuntimeError(f"[H3 Text Encoders] quantized tensor {key} of {path.name} has no parameter in the model.")
-            description = _description(handle, layer, metadata_layers) or {}
+            description = (_description(handle, layer, metadata_layers) or {}) if layer is not None else {}
             entries.setdefault(hit[0], []).append((hit[1], key, description))
         held = 0
         for name, parts in entries.items():
             module, leaf = owners[name]
             parameter = params[name]
             shape, dtype = tuple(parameter.shape), parameter.dtype
-            if isinstance(module, nn.Embedding) and all(_rowwise(d, handle, k) for _, k, d in parts):
-                _look_up(module, parameter, [(part, handle.get_tensor(k), handle.get_tensor(_side_key(k, layers, "weight_scale")))
-                                             for part, k, _ in parts])
+            if isinstance(module, nn.Embedding) and all(k in dense_tables or _rowwise(d, handle, k) for _, k, d in parts):
+                table = []
+                for part, key, _ in parts:
+                    layer = _layer_of(key, layers) or key.removesuffix(".weight")
+                    scale_key = f"{layer}.weight_scale"
+                    if key in dense_tables and scale_key not in header:
+                        scale_key = f"{_SHARD.match(key)['table']}.weight_scale"
+                    scale = handle.get_tensor(scale_key) if scale_key in header else None
+                    table.append((part, handle.get_tensor(key), scale))
+                _look_up(module, parameter, table)
                 held += len(parts)
                 continue
             stored = []
@@ -264,16 +279,15 @@ def hold(model: nn.Module, path: Path) -> int:
     return held
 
 
-def _side_key(key: str, layers, side: str) -> str:
-    return f"{_layer_of(key, layers)}.{side}"
-
-
 def _rowwise(description: dict, handle, key: str) -> bool:
     """int8 with one scale per row (no rotation): rows decode alone, so a table can be looked up without expanding."""
     if description.get("format") != "int8_tensorwise" or description.get("convrot"):
         return False
     scale_key = key.removesuffix(".weight") + ".weight_scale"
-    return scale_key in handle.keys() and handle.get_slice(scale_key).get_shape()[0] == handle.get_slice(key).get_shape()[0]
+    if scale_key not in handle.keys():
+        return False
+    rows = handle.get_slice(key).get_shape()[0]
+    return tuple(handle.get_slice(scale_key).get_shape()) in {(rows,), (rows, 1)}
 
 
 def _routed(args, kwargs, banks: int) -> Optional[torch.Tensor]:
@@ -312,11 +326,38 @@ def _empty_hook(module: nn.Module, _args, _output) -> None:
 
 
 def _look_up(module: nn.Embedding, parameter: nn.Parameter, parts) -> None:
-    """An int8 table looked up row by row from CPU memory, never expanded."""
+    """Keep the original shards and gather only the requested rows."""
     parts = sorted(parts, key=lambda item: item[0][0].start if item[0] else 0)
-    codes = torch.cat([value for _, value, _ in parts]) if len(parts) > 1 else parts[0][1]
-    scales = torch.cat([scale.reshape(-1, 1) for _, _, scale in parts]).float()
-    _replace_forward(module, parameter, lambda rows: codes[rows].float() * scales[rows])
+    shard_rows, width = parts[0][1].shape
+    if sum(value.shape[0] for _, value, _ in parts) != parameter.shape[0] or any(
+        value.shape[1] != width or (part[0].start if part else 0) != index * shard_rows
+        for index, (part, value, _) in enumerate(parts)
+    ):
+        raise RuntimeError("[H3 Text Encoders] Incomplete or inconsistent embedding table shards.")
+
+    def lookup(ids: torch.Tensor) -> torch.Tensor:
+        indices = ids.reshape(-1)
+        shard_ids = indices // shard_rows
+        if indices.numel() and (int(indices.min()) < 0 or int(indices.max()) >= row_count):
+            raise IndexError("Embedding index out of range")
+        result = torch.empty((indices.numel(), width), dtype=dtype)
+        for shard_id in shard_ids.unique().tolist():
+            _, values, scales = parts[shard_id]
+            positions = (shard_ids == shard_id).nonzero(as_tuple=True)[0]
+            rows = indices[positions] - shard_id * shard_rows
+            if values.dtype in _FLOAT8:
+                # CPU advanced indexing supports bytes, including the raw FP8 storage.
+                selected = values.view(torch.uint8)[rows].view(values.dtype)
+            else:
+                selected = values[rows]
+            if scales is not None:
+                scale = scales if scales.numel() == 1 else scales[rows].reshape(-1, 1)
+                selected = selected.float() * scale.float()
+            result[positions] = selected.to(dtype)
+        return result.reshape(*ids.shape, width)
+
+    row_count, dtype = parameter.shape[0], parameter.dtype
+    _replace_forward(module, parameter, lookup)
 
 
 def _tables_on_cpu(model: nn.Module) -> None:
@@ -348,9 +389,10 @@ def _replace_forward(module: nn.Embedding, parameter: nn.Parameter, rows_of: Cal
 
 
 def from_pretrained(factory, folder: Path, path: Path, dtype: torch.dtype):
-    """``factory.from_pretrained(folder)`` for a single quantized file linked in ``folder``: the float tensors load
-    as usual (transformers' own key conversions included), the packed ones are held by :func:`hold`."""
-    from transformers import PreTrainedModel
+    """Load regular tensors with Transformers and attach packed weights and tables separately."""
+    from safetensors import safe_open
+    from transformers import AutoConfig, PreTrainedModel
+    from transformers.models.auto.auto_factory import _get_model_class
 
     original = getattr(PreTrainedModel, "_initialize_missing_keys", None)
 
@@ -363,10 +405,26 @@ def from_pretrained(factory, folder: Path, path: Path, dtype: torch.dtype):
     if original is not None:
         PreTrainedModel._initialize_missing_keys = skip_filled
     try:
-        model = factory.from_pretrained(str(folder), dtype=dtype, trust_remote_code=False, low_cpu_mem_usage=True,
-                                        ignore_mismatched_sizes=True)
+        header, _ = read_header(path)
+        layers = _quantized_layers(path)
+        dense_tables = _dense_tables(header, layers)
+        dense_scales = {f"{_SHARD.match(key)['table']}.weight_scale" for key in dense_tables}
+        dense_scales.update(f"{key.removesuffix('.weight')}.weight_scale" for key in dense_tables)
+        config = AutoConfig.from_pretrained(str(folder), trust_remote_code=False)
+        if type(config) not in factory._model_mapping:
+            raise ValueError(f"{factory.__name__} does not support {type(config).__name__}")
+        model_class = _get_model_class(config, factory._model_mapping)
+        with safe_open(str(path), framework="pt", device="cpu") as source:
+            weights = {
+                key: source.get_slice(key)
+                for key in header
+                if key not in dense_tables and key not in dense_scales
+                and not key.endswith(".comfy_quant") and _layer_of(key, layers) is None
+                and not (key.rsplit(".", 1)[-1] in _SIDES and key.rsplit(".", 1)[0] in layers)
+            }
+            model = model_class.from_pretrained(None, config=config, state_dict=weights, dtype=dtype)
+            hold(model, path, source)
     finally:
         if original is not None:
             PreTrainedModel._initialize_missing_keys = original
-    hold(model, path)
     return model
