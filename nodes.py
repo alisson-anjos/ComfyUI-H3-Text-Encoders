@@ -1578,7 +1578,7 @@ class _HFPlatosKeyCLIP:
                 ids = enc["input_ids"].to(device)
                 mask = enc["attention_mask"].to(device)
                 out = self._backbone(input_ids=ids, attention_mask=mask, output_hidden_states=True, use_cache=False)
-                all_hs = out.hidden_states
+                all_hs = _merge_streams(out.hidden_states)
                 valid = mask[0].bool().cpu() & (~spec)
                 if not valid.any():
                     valid = mask[0].bool().cpu()
@@ -1603,7 +1603,7 @@ class _HFPlatosKeyCLIP:
                     mask = torch.ones_like(ids)
                     with _apply_te_lora_hooks(self._backbone, self.te_lora_pairs, self.te_lora_scale):
                         out = self._backbone(input_ids=ids, attention_mask=mask, output_hidden_states=True, use_cache=False)
-                    all_hs = out.hidden_states
+                    all_hs = _merge_streams(out.hidden_states)
                     sel = [idx + offset for idx in q_last]
                     layers_meta = self.key.metadata.get("donor_layers")
                     if layers_meta:
@@ -1631,7 +1631,7 @@ class _HFPlatosKeyCLIP:
             mask = enc["attention_mask"].to(device)
             with _apply_te_lora_hooks(self._backbone, self.te_lora_pairs, self.te_lora_scale):
                 out = self._backbone(input_ids=ids, attention_mask=mask, output_hidden_states=True, use_cache=False)
-            all_hs = out.hidden_states
+            all_hs = _merge_streams(out.hidden_states)
             valid = mask[0].bool().cpu() & (~spec)
             if not valid.any():
                 valid = mask[0].bool().cpu()
@@ -1968,6 +1968,19 @@ class PlatosKeyHFTextEncoderLoader:
         )
         return (clip,)
 
+
+
+def _merge_streams(hidden_states):
+    """Models with hyper-connections (Qwen4) keep k residual streams side by side in their intermediate hidden states
+    (k x the model width) and mix them only after the last layer: average the streams so every layer has the width
+    of the last one."""
+    width = hidden_states[-1].shape[-1]
+    merged = []
+    for h in hidden_states:
+        if h.shape[-1] != width and h.shape[-1] % width == 0:
+            h = h.unflatten(-1, (h.shape[-1] // width, width)).mean(-2)
+        merged.append(h)
+    return tuple(merged)
 
 def discover_text_encoder_files() -> List[str]:
     """Every .safetensors under ComfyUI's text_encoders folders (subfolders included)."""
