@@ -1292,6 +1292,36 @@ class PlatosKeyPatchCLIP:
         return (patched,)
 
 
+class _Qwen4ImageProcessor:
+    """Prepare Qwen4 image placeholders from the built-in processor and the compatible tokenizer."""
+
+    def __init__(self, tokenizer, image_processor, image_token_id: int, spatial_merge_size: int):
+        self.tokenizer = tokenizer
+        self.image_processor = image_processor
+        self.image_token_id = image_token_id
+        self.merge = spatial_merge_size
+
+    def __call__(self, text, images, return_tensors="pt"):
+        encoded = self.image_processor(images=images, return_tensors=return_tensors)
+        grid = encoded["image_grid_thw"]
+        counts = (grid.prod(dim=-1) // self.merge**2).tolist()
+        token_ids = self.tokenizer(text, add_special_tokens=False)["input_ids"]
+        if token_ids.count(self.image_token_id) != len(counts):
+            raise RuntimeError("Qwen4 image placeholders do not match the reference images.")
+        lengths = iter(counts)
+        expanded = []
+        for token in token_ids:
+            expanded.extend([token] * next(lengths) if token == self.image_token_id else [token])
+        ids = torch.tensor([expanded], dtype=torch.long)
+        return {
+            "input_ids": ids,
+            "attention_mask": torch.ones_like(ids),
+            "pixel_values": encoded["pixel_values"],
+            "image_grid_thw": grid,
+            "mm_token_type_ids": (ids == self.image_token_id).long(),
+        }
+
+
 class _HFPlatosKeyCLIP:
     """ComfyUI CLIP-compatible wrapper around any HuggingFace `transformers` text encoder + Plato's Key.
 
@@ -1399,6 +1429,12 @@ class _HFPlatosKeyCLIP:
                 m = AutoModel.from_pretrained(self.model_id, dtype=tdtype, trust_remote_code=self.trust_remote_code, low_cpu_mem_usage=True)
             except Exception:
                 m = AutoModelForCausalLM.from_pretrained(self.model_id, dtype=tdtype, trust_remote_code=self.trust_remote_code, low_cpu_mem_usage=True)
+        if self.vision_proj is not None and getattr(m.config, "model_type", None) == "qwen4_moe":
+            from transformers import AutoImageProcessor
+
+            image_processor = AutoImageProcessor.from_pretrained(self.model_id, trust_remote_code=False)
+            self._proc = _Qwen4ImageProcessor(self._tok, image_processor, m.config.image_token_id,
+                                              m.config.vision_config.spatial_merge_size)
         m.eval()
         m.requires_grad_(False)
         strip_attrs = ("audio_tower", "lm_head") if self.vision_proj is not None else ("visual", "vision_tower", "audio_tower", "multi_modal_projector", "lm_head")
@@ -1440,6 +1476,45 @@ class _HFPlatosKeyCLIP:
             except ValueError as exc:  # this class does not take the configuration: try the next one
                 last = exc
         raise RuntimeError(f"[Plato's Key] transformers has no model class for {self.quantized_file}: {last}")
+
+    def _encode_qwen4_vision(self, inputs, device):
+        import json
+
+        model = self._model.model
+        tower = model.visual
+        image_mask = inputs["input_ids"][0] == self._proc.image_token_id
+        captured = []
+
+        def capture(_module, _args, output):
+            features = getattr(output, "pooler_output", None)
+            if not isinstance(features, torch.Tensor):
+                raise RuntimeError("The Qwen4 vision tower did not return projected image tokens.")
+            captured.append(features.detach())
+
+        hook = tower.register_forward_hook(capture)
+        try:
+            with torch.no_grad(), _apply_te_lora_hooks(self._backbone, self.te_lora_pairs, self.te_lora_scale), \
+                    _apply_vis_lora_hooks(self._model, self.vis_lora_pairs, self.vis_lora_scale):
+                out = model(**{name: value.to(device) for name, value in inputs.items()},
+                            use_cache=False, output_hidden_states=True, return_dict=True)
+        finally:
+            hook.remove()
+        hidden = _merge_streams(out.hidden_states)
+        layers = json.loads(self.key.metadata["donor_layers"])
+        text = torch.cat([hidden[i].float() for i in layers], dim=-1).cpu()
+        result = apply_platos_key(text, self.key, strength=self.strength)
+        rotation, donor_mean, target_mean = self.vision_proj
+        if len(captured) != 1 or captured[0].shape != (int(image_mask.sum()), rotation.shape[0]):
+            raise RuntimeError("Qwen4 vision tokens do not match the reference placeholders or the Plato's Key.")
+        image_states = captured[0].float().cpu()
+        result[:, image_mask] = (((image_states - donor_mean.float()) @ rotation.float()) *
+                                 self.strength + target_mean.float()).to(result.dtype)
+        tags = (~image_mask).long().unsqueeze(0)
+        conditioning = [[result, {"pooled_output": torch.zeros((1, self.key.d_target), dtype=result.dtype),
+                                  "minimax_token_tags": tags}]]
+        if self.inject_token0_sink:
+            return _inject_h3_token0_sink(conditioning, self.key.d_target, strength=self.strength)
+        return conditioning
 
     def tokenize(self, text: str, **kwargs):
         return {
@@ -1496,6 +1571,8 @@ class _HFPlatosKeyCLIP:
                     try:
                         inputs = self._proc(text=full_text, images=pil_imgs, return_tensors="pt")
                         ids_list = inputs["input_ids"][0].tolist()
+                        if isinstance(self._proc, _Qwen4ImageProcessor):
+                            return self._encode_qwen4_vision(inputs, device)
                         layers_meta = self.key.metadata.get("donor_layers")
                         if layers_meta:
                             import json as _json
