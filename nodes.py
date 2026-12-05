@@ -1563,7 +1563,7 @@ class _HFPlatosKeyCLIP:
                 return False
         return False
 
-    def _encode_qwen4_native_vision(self, full_text: str, pil_imgs: list, device: torch.device, stream: bool = False):
+    def _encode_qwen4_native_vision(self, full_text: str, pil_imgs: list, device: torch.device, stream: bool = False, prompt_text: str = ""):
         import json
         from contextlib import nullcontext
         import numpy as _np
@@ -1581,22 +1581,32 @@ class _HFPlatosKeyCLIP:
         merge = int(self._model.visual.spatial_merge_size)
         counts = [int(g.prod().item()) // (merge * merge) for g in grids]
         image_token_id = int(self._model.config.ple_image_token_id)
-        token_ids = self._tok(full_text, add_special_tokens=False)["input_ids"]
+        try:
+            enc_full = self._tok(full_text, add_special_tokens=False, return_offsets_mapping=True)
+            token_ids = enc_full["input_ids"]
+            raw_offsets = enc_full.get("offset_mapping")
+        except Exception:
+            token_ids = self._tok(full_text, add_special_tokens=False)["input_ids"]
+            raw_offsets = None
         if token_ids.count(image_token_id) != len(counts):
             raise RuntimeError("Qwen4 image placeholders do not match the reference images.")
 
         expanded: List[int] = []
+        expanded_offsets: List[Optional[Tuple[int, int]]] = []
         embeds_info = []
         img_idx = 0
-        for tok_id in token_ids:
+        for tok_pos, tok_id in enumerate(token_ids):
             if tok_id == image_token_id:
                 start_pos = len(expanded)
                 n_tok = counts[img_idx]
                 expanded.extend([tok_id] * n_tok)
+                expanded_offsets.extend([None] * n_tok)
                 embeds_info.append({"type": "image", "index": start_pos, "size": n_tok, "extra": grids[img_idx]})
                 img_idx += 1
             else:
                 expanded.append(tok_id)
+                off = raw_offsets[tok_pos] if raw_offsets is not None else None
+                expanded_offsets.append((int(off[0]), int(off[1])) if off is not None else None)
 
         ids = torch.tensor([expanded], dtype=torch.long, device=device)
         mask = torch.ones_like(ids)
@@ -1640,6 +1650,42 @@ class _HFPlatosKeyCLIP:
             s_i = max(0, int(info["index"]) - 1)
             e_i = min(len(expanded), int(info["index"]) + int(info["size"]) + 1)
             tags[s_i:e_i] = 0
+
+        # Apply exact char_overlap_qwen resampling to the trailing prompt text so donor tokens
+        # (e.g. Qwen4 248k vocab) land on Qwen3-VL-32B's exact 151k subword grid, matching training.
+        if (
+            self.key.metadata.get("alignment") == "char_overlap_qwen"
+            and prompt_text
+            and raw_offsets is not None
+            and full_text.endswith(prompt_text)
+        ):
+            p_char_start = len(full_text) - len(prompt_text)
+            last_vis_end = max((int(info["index"]) + int(info["size"]) + 1 for info in embeds_info), default=0)
+            p_tok_start = None
+            for idx_t in range(last_vis_end, len(expanded_offsets)):
+                off = expanded_offsets[idx_t]
+                if off is not None and off[1] > p_char_start:
+                    p_tok_start = idx_t
+                    break
+            if p_tok_start is not None and p_tok_start < result.shape[1]:
+                p_donor_offs = [
+                    (max(0, o[0] - p_char_start), max(0, o[1] - p_char_start))
+                    for o in expanded_offsets[p_tok_start:]
+                    if o is not None
+                ]
+                if len(p_donor_offs) == (result.shape[1] - p_tok_start):
+                    try:
+                        q_tok = _get_qwen_target_tokenizer()
+                        q_enc = q_tok(prompt_text, return_offsets_mapping=True, add_special_tokens=False)
+                        q_offs = [(int(s), int(e)) for s, e in q_enc["offset_mapping"]]
+                        if q_offs:
+                            A = _char_overlap_matrix(q_offs, p_donor_offs).to(device=result.device, dtype=result.dtype)
+                            p_resampled = torch.matmul(A, result[:, p_tok_start:])
+                            result = torch.cat([result[:, :p_tok_start], p_resampled], dim=1)
+                            tags = torch.cat([tags[:p_tok_start], torch.ones(p_resampled.shape[1], dtype=torch.long)], dim=0)
+                    except Exception as exc:
+                        print(f"[Plato's Key] Qwen4 vision char_overlap_qwen skipped: {exc}")
+
         tags = tags.unsqueeze(0)
         conditioning = [[result, {"pooled_output": torch.zeros((1, self.key.d_target), dtype=result.dtype),
                                   "minimax_token_tags": tags}]]
@@ -1718,7 +1764,7 @@ class _HFPlatosKeyCLIP:
                         self._model.to(device)
                     try:
                         if self._is_qwen4_native:
-                            return self._encode_qwen4_native_vision(full_text, pil_imgs, device, stream=use_stream)
+                            return self._encode_qwen4_native_vision(full_text, pil_imgs, device, stream=use_stream, prompt_text=text)
                         inputs = self._proc(text=full_text, images=pil_imgs, return_tensors="pt")
                         ids_list = inputs["input_ids"][0].tolist()
                         if isinstance(self._proc, _Qwen4ImageProcessor):
