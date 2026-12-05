@@ -1633,7 +1633,14 @@ class _HFPlatosKeyCLIP:
         image_mask_cpu = image_mask.cpu()
         result[:, image_mask_cpu] = (((image_states - donor_mean.float()) @ rotation.float()) *
                                      self.strength + target_mean.float()).to(result.dtype)
-        tags = (~image_mask_cpu).long().unsqueeze(0)
+        # Match official comfy/text_encoders/minimax.py: whole vision block (including flanking
+        # <|vision_start|> and <|vision_end|>) carries VIDEO tag 0; text carries tag 1.
+        tags = torch.ones(len(expanded), dtype=torch.long)
+        for info in embeds_info:
+            s_i = max(0, int(info["index"]) - 1)
+            e_i = min(len(expanded), int(info["index"]) + int(info["size"]) + 1)
+            tags[s_i:e_i] = 0
+        tags = tags.unsqueeze(0)
         conditioning = [[result, {"pooled_output": torch.zeros((1, self.key.d_target), dtype=result.dtype),
                                   "minimax_token_tags": tags}]]
         if self.inject_token0_sink:
