@@ -1314,8 +1314,10 @@ class _HFPlatosKeyCLIP:
         vision_proj: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         vis_lora_pairs: Optional[Dict[str, Tuple[torch.Tensor, torch.Tensor]]] = None,
         vis_lora_scale: float = 1.0,
+        quantized_file: Optional[str] = None,
     ):
         self.model_id = model_id
+        self.quantized_file = quantized_file
         self.key = key
         self.strength = float(strength)
         self.dtype_str = dtype_str
@@ -1352,6 +1354,7 @@ class _HFPlatosKeyCLIP:
             vision_proj=self.vision_proj,
             vis_lora_pairs=self.vis_lora_pairs,
             vis_lora_scale=self.vis_lora_scale,
+            quantized_file=self.quantized_file,
         )
         c._tok = self._tok
         c._proc = self._proc
@@ -1365,11 +1368,20 @@ class _HFPlatosKeyCLIP:
         from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
         dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
         tdtype = dtype_map.get(self.dtype_str, torch.bfloat16)
-        self._tok = AutoTokenizer.from_pretrained(self.model_id, use_fast=True, trust_remote_code=self.trust_remote_code)
+        remote = self.trust_remote_code and not self.quantized_file  # a quantized file's folder never carries code
+        try:
+            self._tok = AutoTokenizer.from_pretrained(self.model_id, use_fast=True, trust_remote_code=remote)
+        except Exception:
+            # repositories whose main tokenizer needs their own code ship a standard one in tokenizer-compat (Qwen4)
+            if not (Path(self.model_id) / "tokenizer-compat").is_dir():
+                raise
+            self._tok = AutoTokenizer.from_pretrained(self.model_id, subfolder="tokenizer-compat", use_fast=True)
         if self._tok.pad_token_id is None:
             self._tok.pad_token = self._tok.eos_token or self._tok.unk_token
         m = None
-        if self.vision_proj is not None:
+        if self.quantized_file:
+            m = self._load_quantized(tdtype)
+        if m is None and self.vision_proj is not None:
             try:
                 from transformers import AutoProcessor
                 self._proc = AutoProcessor.from_pretrained(self.model_id, trust_remote_code=self.trust_remote_code)
@@ -1405,6 +1417,29 @@ class _HFPlatosKeyCLIP:
             bb = m
         self._model = m
         self._backbone = bb
+
+    def _load_quantized(self, tdtype):
+        """A single quantized .safetensors (ComfyUI layout): float tensors load as usual, the packed matrices stay
+        packed and are expanded layer by layer while encoding (see quantized_loader)."""
+        from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText
+        from . import quantized_loader
+
+        try:
+            config = AutoConfig.from_pretrained(self.model_id, trust_remote_code=False)
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError(
+                f"[Plato's Key] The installed transformers does not know this model ({exc}). Models newer than its last "
+                "release (Qwen4) need it from source: pip install -U git+https://github.com/huggingface/transformers "
+                "(plus flash-linear-attention for fast linear attention).") from exc
+        factories = ([AutoModelForImageTextToText] if getattr(config, "vision_config", None) is not None else []) \
+            + [AutoModelForCausalLM, AutoModel]
+        last = None
+        for factory in factories:
+            try:
+                return quantized_loader.from_pretrained(factory, Path(self.model_id), Path(self.quantized_file), tdtype)
+            except ValueError as exc:  # this class does not take the configuration: try the next one
+                last = exc
+        raise RuntimeError(f"[Plato's Key] transformers has no model class for {self.quantized_file}: {last}")
 
     def tokenize(self, text: str, **kwargs):
         return {
@@ -1666,11 +1701,18 @@ def _text_encoder_roots() -> List[Path]:
     return roots
 
 
+def _single_quantized(path: Path) -> bool:
+    from .quantized_loader import base_model, is_quantized_file
+
+    return is_quantized_file(path) and base_model(path) is not None
+
+
 def discover_hf_text_encoders() -> List[str]:
     """Return HF-format model folders inside ComfyUI's text_encoders directories + HF presets.
 
-    Single-file ComfyUI encoders (e.g. qwen3.5_9b_int8_convrot.safetensors) are not listed: transformers
-    cannot load them. Those go through CLIPLoader + Plato's Key Patch CLIP."""
+    Single quantized files whose metadata names their base model (written by LatentFlow, e.g.
+    qwen4_35b_a3b_w4a8_gptq.safetensors) are listed too. Other single-file ComfyUI encoders
+    (e.g. qwen3.5_9b_int8_convrot.safetensors) go through CLIPLoader + Plato's Key Patch CLIP."""
     found: List[str] = []
     seen = set()
     for root in _text_encoder_roots():
@@ -1694,6 +1736,11 @@ def discover_hf_text_encoders() -> List[str]:
                                     seen.add(rel)
                                     found.append(rel)
 
+                elif item.suffix == ".safetensors" and item.name not in seen and _single_quantized(item):
+                    # a single quantized file (ComfyUI layout) that names the model it came from: loaded with its
+                    # base model's configuration and tokenizer (see quantized_loader)
+                    seen.add(item.name)
+                    found.append(item.name)
         except Exception:
             pass
     for preset in _HF_PRESETS:
@@ -1829,6 +1876,14 @@ class PlatosKeyHFTextEncoderLoader:
                         "tooltip": "Optional: enter ANY HuggingFace repo ID (e.g. 'Qwen/Qwen3-8B') to validate (config+tokenizer+weights) and download straight into models/text_encoders/.",
                     },
                 ),
+                "base_model_repo": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Only for a single quantized .safetensors: the HuggingFace repo its configuration and tokenizer come from (e.g. 'Qwen/Qwen4-35B-A3B'). Leave empty when the file names it in its metadata (files written by LatentFlow do).",
+                    },
+                ),
                 "inject_token0_sink": (
                     "BOOLEAN",
                     {
@@ -1858,14 +1913,28 @@ class PlatosKeyHFTextEncoderLoader:
         inject_token0_sink: bool = True,
         text_lora_strength: float = 1.0,
         vision_lora_strength: float = 1.0,
+        base_model_repo: str = "",
     ) -> Tuple[Any]:
         dl_repo = (hf_download_repo or hf_repo_id_override or "").strip()
+        quantized_file = None
         if dl_repo:
             resolved_model = _validate_and_download_hf_repo(dl_repo)
         else:
             resolved_model = resolve_hf_text_encoder(text_encoder, "")
             if text_encoder.strip().startswith("hf:"):
                 resolved_model = _validate_and_download_hf_repo(resolved_model)
+            elif Path(resolved_model).is_file() and resolved_model.endswith(".safetensors"):
+                from .quantized_loader import base_model, config_folder, is_quantized_file
+
+                path = Path(resolved_model)
+                repo = (base_model_repo or "").strip() or base_model(path)
+                if not is_quantized_file(path) or not repo:
+                    raise ValueError(
+                        f"[Plato's Key] '{text_encoder}' is a single .safetensors file without quantized layers or a "
+                        "base model to take its configuration from. Set base_model_repo, or use CLIPLoader + "
+                        "'Plato's Key Patch CLIP' for ComfyUI text encoders.")
+                quantized_file = str(path)
+                resolved_model = str(config_folder(path, repo))
             elif Path(resolved_model).exists() and not (Path(resolved_model) / "config.json").is_file():
                 raise ValueError(
                     f"[Plato's Key] '{text_encoder}' is not a HuggingFace model folder (no config.json), so this loader "
@@ -1896,6 +1965,7 @@ class PlatosKeyHFTextEncoderLoader:
             vision_proj=vision_proj,
             vis_lora_pairs=vis_lora_pairs,
             vis_lora_scale=vis_lora_scale * float(vision_lora_strength),
+            quantized_file=quantized_file,
         )
         return (clip,)
 

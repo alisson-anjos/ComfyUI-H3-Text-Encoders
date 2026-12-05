@@ -117,3 +117,20 @@ keeping the projection active. Existing `.safetensors` keys work with these cont
 ## License
 
 Apache 2.0 — see [LICENSE](LICENSE). Inspired by Stanford Hazy Research's [Plato's Key](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key).
+
+
+## Single quantized files (LatentFlow)
+
+`Plato's Key Load Any HF Text Encoder` also loads one quantized `.safetensors` in ComfyUI's layout, such as
+`qwen4_35b_a3b_w4a8_gptq_ngram_bf16.safetensors` from
+[TE-PK-Minimax-H3](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3) (written by
+[LatentFlow](https://github.com/alisson-anjos/LatentFlow)). Put it in `models/text_encoders/`: it appears in the
+dropdown when its metadata names the model it came from; otherwise set `base_model_repo`.
+
+- The configuration and tokenizer of that model are downloaded once (no weights) into a hidden folder next to the file.
+- Quantized matrices stay packed and are expanded layer by layer while encoding; in a mixture of experts only the
+  experts the router picks. Qwen4-35B-A3B W4A8 encodes in about 21 GB of VRAM; tables over 1 GB (its n-gram table)
+  stay in RAM. `offload_to_cpu` still frees the VRAM after encoding.
+- Decoding uses comfy-kitchen (installed with ComfyUI).
+- Qwen4 needs transformers from source until a release supports it:
+  `pip install -U git+https://github.com/huggingface/transformers` (and `flash-linear-attention` for speed).
