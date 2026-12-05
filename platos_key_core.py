@@ -345,3 +345,135 @@ def load_platos_key(path: str | Path, device: str | torch.device = "cpu") -> Pla
         target_mean=tensors["target_mean"],
         metadata=metadata,
     )
+
+
+def load_spanflow_state(path: str | Path) -> Optional[Dict[str, torch.Tensor]]:
+    """Load optional Plato's Key v2 Span-Flow Connector weights (`spanflow.*`) from a `.safetensors` key."""
+    from safetensors import safe_open
+
+    in_path = Path(path)
+    if not in_path.is_file():
+        return None
+    state: Dict[str, torch.Tensor] = {}
+    with safe_open(str(in_path), framework="pt", device="cpu") as f:
+        for k in f.keys():
+            if k.startswith("spanflow."):
+                state[k[len("spanflow."):]] = f.get_tensor(k).float()
+    return state if state else None
+
+
+def char_overlap_with_span_pos(
+    q_offsets: list[tuple[int, int]],
+    d_offsets: list[tuple[int, int]],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build row-stochastic [Tq, Td] char-overlap matrix A and [Tq, 3] relative span positions (rel_start, rel_end, span_ratio)."""
+    tq, td = len(q_offsets), len(d_offsets)
+    A = torch.zeros((tq, td), dtype=torch.float32)
+    pos = torch.zeros((tq, 3), dtype=torch.float32)
+    j0 = 0
+    for i, (qs, qe) in enumerate(q_offsets):
+        if qe <= qs:
+            pos[i, 1] = 1.0
+            pos[i, 2] = 1.0
+            continue
+        while j0 < td and d_offsets[j0][1] <= qs:
+            j0 += 1
+        best_j, best_ov = -1, 0
+        ov_sum = 0.0
+        for j in range(j0, td):
+            ds, de = d_offsets[j]
+            if ds >= qe:
+                break
+            ov = min(qe, de) - max(qs, ds)
+            if ov > 0:
+                A[i, j] = ov
+                ov_sum += ov
+                if ov > best_ov:
+                    best_ov = ov
+                    best_j = j
+        if ov_sum > 0:
+            A[i] /= ov_sum
+            ds, de = d_offsets[best_j]
+            d_len = max(1.0, float(de - ds))
+            pos[i, 0] = max(0.0, min(1.0, (qs - ds) / d_len))
+            pos[i, 1] = max(0.0, min(1.0, (qe - ds) / d_len))
+            pos[i, 2] = max(0.0, min(1.0, (qe - qs) / d_len))
+        else:
+            pos[i, 1] = 1.0
+            pos[i, 2] = 1.0
+    return A, pos
+
+
+def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps) * weight
+
+
+@torch.no_grad()
+def apply_spanflow_connector(
+    x_donor: torch.Tensor,
+    sf: Dict[str, torch.Tensor],
+    pos: Optional[torch.Tensor] = None,
+    strength: float = 1.0,
+) -> torch.Tensor:
+    """Apply Plato's Key v2 Span-Flow Connector (Purified Standardized Ridge + Temporal SwiGLU residual)."""
+    import torch.nn.functional as _F
+
+    orig_dtype = x_donor.dtype
+    dev = x_donor.device
+    squeezed = (x_donor.ndim == 2)
+    x = x_donor.unsqueeze(0).float() if squeezed else x_donor.float()
+    B, T, _ = x.shape
+
+    in_mean = sf["in_mean"].to(dev)
+    in_std = sf["in_std"].to(dev)
+    out_mean = sf["out_mean"].to(dev)
+    out_std = sf["out_std"].to(dev)
+    W_std = sf["W_std"].to(dev)
+    b_std = sf["b_std"].to(dev)
+
+    xz = (x - in_mean) / in_std
+    base_z = xz @ W_std + b_std
+
+    if pos is None:
+        p = torch.zeros((B, T, 3), dtype=torch.float32, device=dev)
+        p[..., 1] = 1.0
+        p[..., 2] = 1.0
+    else:
+        p = pos.to(device=dev, dtype=torch.float32)
+        if p.ndim == 2:
+            p = p.unsqueeze(0).expand(B, -1, -1)
+
+    h = _F.linear(torch.cat([xz, p], dim=-1), sf["in_proj.weight"].to(dev), sf["in_proj.bias"].to(dev))
+    if "qkv.weight" in sf:
+        # v2.1 Span-Flow Transformer: Block 1 (Conv1d k=3,5 + SwiGLU) + Block 2 (Bidirectional Self-Attention + SwiGLU)
+        h_n = _rms_norm(h, sf["norm1.weight"].to(dev))
+        ht = h_n.transpose(1, 2)
+        c3 = _F.conv1d(ht, sf["conv3.weight"].to(dev), sf["conv3.bias"].to(dev), padding=1, groups=h.shape[-1])
+        c5 = _F.conv1d(ht, sf["conv5.weight"].to(dev), sf["conv5.bias"].to(dev), padding=2, groups=h.shape[-1])
+        h = h + 0.5 * (c3 + c5).transpose(1, 2)
+        g1, u1 = _F.linear(_rms_norm(h, sf["norm2.weight"].to(dev)), sf["ffn1_gu.weight"].to(dev)).chunk(2, dim=-1)
+        h = h + _F.linear(_F.silu(g1) * u1, sf["ffn1_down.weight"].to(dev))
+        q, k, v = _F.linear(_rms_norm(h, sf["norm3.weight"].to(dev)), sf["qkv.weight"].to(dev)).chunk(3, dim=-1)
+        n_heads = 16
+        hd = h.shape[-1] // n_heads
+        q = q.view(B, T, n_heads, hd).transpose(1, 2)
+        k = k.view(B, T, n_heads, hd).transpose(1, 2)
+        v = v.view(B, T, n_heads, hd).transpose(1, 2)
+        a = _F.scaled_dot_product_attention(q, k, v, is_causal=False).transpose(1, 2).contiguous().view(B, T, h.shape[-1])
+        h = h + _F.linear(a, sf["attn_out.weight"].to(dev))
+        g2, u2 = _F.linear(_rms_norm(h, sf["norm4.weight"].to(dev)), sf["ffn2_gu.weight"].to(dev)).chunk(2, dim=-1)
+        delta_z = _F.linear(_F.silu(g2) * u2, sf["out_proj.weight"].to(dev), sf["out_proj.bias"].to(dev))
+    else:
+        # v2.0 Span-Flow Connector: Conv1d k=3,5 + SwiGLU
+        h = _rms_norm(h, sf["norm1.weight"].to(dev))
+        ht = h.transpose(1, 2)
+        c3 = _F.conv1d(ht, sf["conv3.weight"].to(dev), sf["conv3.bias"].to(dev), padding=1, groups=h.shape[-1])
+        c5 = _F.conv1d(ht, sf["conv5.weight"].to(dev), sf["conv5.bias"].to(dev), padding=2, groups=h.shape[-1])
+        h = h + 0.5 * (c3 + c5).transpose(1, 2)
+        h = _rms_norm(h, sf["norm2.weight"].to(dev))
+        g, u = _F.linear(h, sf["gate_up.weight"].to(dev)).chunk(2, dim=-1)
+        delta_z = _F.linear(_F.silu(g) * u, sf["out_proj.weight"].to(dev), sf["out_proj.bias"].to(dev))
+
+    pred = out_mean + float(strength) * ((base_z + delta_z) * out_std)
+    out = pred.to(orig_dtype)
+    return out.squeeze(0) if squeezed else out
