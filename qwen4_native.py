@@ -1,10 +1,13 @@
 """Native ComfyUI-ops Qwen4 text & vision encoder backend (zero ``transformers`` model dependency).
 
-Adapted from ComfyUI's native ``comfy/text_encoders/qwen4.py`` architecture so that
-single-file Qwen4 checkpoints (including LatentFlow's W4A8 GPTQ / INT8 / FP8 / BF16
-``.safetensors`` files) run directly on ComfyUI's ``MixedPrecisionOps`` (``Linear``,
-``MoEExperts``, ``Embedding``, ``Conv1d``) without requiring Hugging Face ``transformers``
-from source and without ``mmap`` commit-limit crashes on Windows.
+Adapted from the public ComfyUI Qwen4 implementation by Simon Pinfold (@synap5e) in
+Comfy-Org/ComfyUI (GPL-3.0):
+https://github.com/Comfy-Org/ComfyUI/commit/cc3bfcc2bbb2ce500fa66615376fbb7acbb388b2
+
+Rewritten to run self-contained on stock ComfyUI's ``MixedPrecisionOps`` (``Linear``,
+``MoEExperts``, ``Embedding``, ``Conv1d``) so single-file Qwen4 checkpoints (including
+LatentFlow's W4A8 GPTQ / INT8 / FP8 / BF16 ``.safetensors`` files) work without requiring
+Hugging Face ``transformers`` from source and without ``mmap`` commit-limit crashes on Windows.
 
 Key optimizations for text-encoder & Plato's Key workloads:
 - Skips ``lm_head.*`` and ``mtp.*`` weights completely (~2.55 GiB saved).
