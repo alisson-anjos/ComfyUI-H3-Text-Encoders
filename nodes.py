@@ -25,6 +25,7 @@ except ImportError:
 
 LOCAL_KEYS_DIR = Path(__file__).resolve().parent / "keys"
 _KEY_CACHE: Dict[Tuple[str, float], PlatosKey] = {}
+_SPANFLOW_CACHE: Dict[Tuple[str, float], Optional[Dict[str, torch.Tensor]]] = {}
 _LORA_CACHE: Dict[Tuple[str, float], Tuple[Dict[str, Tuple[torch.Tensor, torch.Tensor]], float]] = {}
 _VIS_LORA_CACHE: Dict[Tuple[str, float], Tuple[Dict[str, Tuple[torch.Tensor, torch.Tensor]], float]] = {}
 _VISION_CACHE: Dict[Tuple[str, float], Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
@@ -585,16 +586,32 @@ def get_cached_key(path: Path) -> PlatosKey:
     return _KEY_CACHE[cache_key]
 
 
+def get_cached_spanflow(path: Path) -> Optional[Dict[str, torch.Tensor]]:
+    """Load and cache optional Span-Flow v2 weights by (resolved_path, mtime)."""
+    resolved = str(path.resolve())
+    mtime = os.path.getmtime(resolved)
+    cache_key = (resolved, mtime)
+    if cache_key not in _SPANFLOW_CACHE:
+        for k in [k for k in _SPANFLOW_CACHE if k[0] == resolved]:
+            del _SPANFLOW_CACHE[k]
+        _SPANFLOW_CACHE[cache_key] = load_spanflow_state(resolved)
+    return _SPANFLOW_CACHE[cache_key]
+
+
 def _transform_conditioning(
     conditioning: List[List[Any]],
     key: PlatosKey,
     strength: float = 1.0,
     apply_to_pooled: bool = False,
+    spanflow_state: Optional[Dict[str, torch.Tensor]] = None,
 ) -> List[List[Any]]:
-    """Apply Plato's Key to every [tensor, dict] entry in a ComfyUI CONDITIONING list."""
+    """Apply Plato's Key (v1 linear or v2 Span-Flow Transformer) to every [tensor, dict] entry in a ComfyUI CONDITIONING list."""
     out_conditioning: List[List[Any]] = []
     for cond_tensor, cond_dict in conditioning:
-        mapped_tensor = apply_platos_key(cond_tensor, key, strength=strength)
+        if spanflow_state is not None:
+            mapped_tensor = apply_spanflow_connector(cond_tensor, spanflow_state, pos=None, strength=strength)
+        else:
+            mapped_tensor = apply_platos_key(cond_tensor, key, strength=strength)
         new_dict = dict(cond_dict) if isinstance(cond_dict, dict) else {}
 
         if apply_to_pooled and "pooled_output" in new_dict:
@@ -652,11 +669,13 @@ class PlatosKeyApply:
     ) -> Tuple[List[List[Any]]]:
         key_path = resolve_key_path(key_file, key_path_override)
         key = get_cached_key(key_path)
+        sf_state = get_cached_spanflow(key_path)
         mapped = _transform_conditioning(
             conditioning=conditioning,
             key=key,
             strength=float(strength),
             apply_to_pooled=bool(apply_to_pooled),
+            spanflow_state=sf_state,
         )
         return (mapped,)
 
@@ -710,11 +729,13 @@ class PlatosKeyCLIPTextEncode:
 
         key_path = resolve_key_path(key_file, key_path_override)
         key = get_cached_key(key_path)
+        sf_state = get_cached_spanflow(key_path)
         mapped = _transform_conditioning(
             conditioning=conditioning,
             key=key,
             strength=float(strength),
             apply_to_pooled=bool(apply_to_pooled),
+            spanflow_state=sf_state,
         )
         return (mapped,)
 
