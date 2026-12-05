@@ -795,7 +795,12 @@ class Qwen4SparseMoe(nn.Module):
         topk_weight, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
         topk_weight = (topk_weight / topk_weight.sum(dim=-1, keepdim=True)).to(flat.dtype)
         routed = self.experts(flat, topk_idx, topk_weight).view(batch, seq_len, hidden)
-        shared = torch.sigmoid(self.shared_expert_gate(x).float()).to(x.dtype) * self.shared_expert(x, norm=None)
+        se = self.shared_expert
+        if getattr(se, "gate_proj", None) is not None and (se.gate_proj._forward_hooks or se.up_proj._forward_hooks):
+            se_out = se.down_proj(se.activation(se.gate_proj(x)) * se.up_proj(x))
+        else:
+            se_out = se(x, norm=None)
+        shared = torch.sigmoid(self.shared_expert_gate(x).float()).to(x.dtype) * se_out
         return routed + shared
 
 
