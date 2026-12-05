@@ -1924,15 +1924,14 @@ class PlatosKeyHFTextEncoderLoader:
             if text_encoder.strip().startswith("hf:"):
                 resolved_model = _validate_and_download_hf_repo(resolved_model)
             elif Path(resolved_model).is_file() and resolved_model.endswith(".safetensors"):
-                from .quantized_loader import base_model, config_folder, is_quantized_file
+                from .quantized_loader import base_model, config_folder
 
                 path = Path(resolved_model)
                 repo = (base_model_repo or "").strip() or base_model(path)
-                if not is_quantized_file(path) or not repo:
+                if not repo:
                     raise ValueError(
-                        f"[Plato's Key] '{text_encoder}' is a single .safetensors file without quantized layers or a "
-                        "base model to take its configuration from. Set base_model_repo, or use CLIPLoader + "
-                        "'Plato's Key Patch CLIP' for ComfyUI text encoders.")
+                        f"[Plato's Key] '{path.name}' does not name the model it came from: set base_model_repo to the "
+                        "HuggingFace repo its configuration and tokenizer come from (e.g. 'Qwen/Qwen4-35B-A3B').")
                 quantized_file = str(path)
                 resolved_model = str(config_folder(path, repo))
             elif Path(resolved_model).exists() and not (Path(resolved_model) / "config.json").is_file():
@@ -1970,6 +1969,56 @@ class PlatosKeyHFTextEncoderLoader:
         return (clip,)
 
 
+def discover_text_encoder_files() -> List[str]:
+    """Every .safetensors under ComfyUI's text_encoders folders (subfolders included)."""
+    names: List[str] = []
+    if folder_paths is not None:
+        try:
+            names = [n for n in folder_paths.get_filename_list("text_encoders") if n.endswith(".safetensors")]
+        except Exception:
+            names = []
+    if not names:
+        for root in _text_encoder_roots():
+            names += [str(p.relative_to(root)).replace("\\", "/") for p in sorted(root.rglob("*.safetensors"))
+                      if not any(part.startswith(".") for part in p.relative_to(root).parts)]
+    return sorted(set(names)) or ["(no .safetensors in models/text_encoders)"]
+
+
+def _text_encoder_file(name: str) -> str:
+    if folder_paths is not None:
+        try:
+            found = folder_paths.get_full_path("text_encoders", name)
+            if found:
+                return found
+        except Exception:
+            pass
+    for root in _text_encoder_roots():
+        if (root / name).is_file():
+            return str(root / name)
+    raise FileNotFoundError(f"[H3 Text Encoders] {name} was not found in models/text_encoders/.")
+
+
+class H3SafetensorsTextEncoderLoader(PlatosKeyHFTextEncoderLoader):
+    """Load one .safetensors from ComfyUI's text_encoders folder through transformers (quantized ones included).
+    Not tied to Plato's Key: with key_file '(none - raw unpatched)' it is a plain text encoder loader."""
+
+    CATEGORY = "loaders"
+
+    @classmethod
+    def INPUT_TYPES(cls) -> Dict[str, Any]:
+        types = PlatosKeyHFTextEncoderLoader.INPUT_TYPES()
+        required = {"safetensors_file": (discover_text_encoder_files(), {
+            "tooltip": "A single .safetensors from models/text_encoders/ (e.g. qwen4_35b_a3b_w4a8_gptq_ngram_bf16.safetensors). "
+                       "Quantized files in ComfyUI's layout stay packed and are expanded layer by layer while encoding."})}
+        required.update({k: v for k, v in types["required"].items() if k != "text_encoder"})
+        optional = {k: v for k, v in types["optional"].items() if k not in ("hf_download_repo",)}
+        return {"required": required, "optional": optional}
+
+    def load(self, safetensors_file: str, key_file: str, **kwargs) -> Tuple[Any]:
+        kwargs.pop("hf_download_repo", None)
+        return super().load(text_encoder=_text_encoder_file(safetensors_file), key_file=key_file, **kwargs)
+
+
 from .calibrate_node import PlatosKeyCalibrateCLIP
 
 NODE_CLASS_MAPPINGS = {
@@ -1977,6 +2026,7 @@ NODE_CLASS_MAPPINGS = {
     "PlatosKeyCLIPTextEncode": PlatosKeyCLIPTextEncode,
     "PlatosKeyPatchCLIP": PlatosKeyPatchCLIP,
     "PlatosKeyHFTextEncoderLoader": PlatosKeyHFTextEncoderLoader,
+    "H3SafetensorsTextEncoderLoader": H3SafetensorsTextEncoderLoader,
     "PlatosKeyCalibrateCLIP": PlatosKeyCalibrateCLIP,
 }
 
@@ -1985,5 +2035,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "PlatosKeyCLIPTextEncode": "Plato's Key CLIP Text Encode",
     "PlatosKeyPatchCLIP": "Plato's Key Patch CLIP (H3 Plug & Play)",
     "PlatosKeyHFTextEncoderLoader": "Plato's Key Load Any HF Text Encoder (H3)",
+    "H3SafetensorsTextEncoderLoader": "Load Text Encoder .safetensors (transformers)",
     "PlatosKeyCalibrateCLIP": "Plato's Key Calibrate Any CLIP (Auto)",
 }

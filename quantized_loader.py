@@ -89,7 +89,7 @@ def config_folder(path: Path, repo_id: str) -> Path:
                 os.link(path, link)
             except OSError as exc:
                 raise RuntimeError(
-                    f"[Plato's Key] Could not link {path.name} into {folder}: enable symlinks (Windows developer mode) "
+                    f"[H3 Text Encoders] Could not link {path.name} into {folder}: enable symlinks (Windows developer mode) "
                     "or keep the file on the same drive as ComfyUI's models folder.") from exc
     return folder
 
@@ -132,7 +132,7 @@ def _decode(description: dict, value: torch.Tensor, sides: Dict[str, Optional[to
     elif kind == "float8_e4m3fn":
         weight = value.float() if scale is None else value.float() * scale.float()
     else:
-        raise RuntimeError(f"[Plato's Key] quantized format '{kind}' is not supported by this loader "
+        raise RuntimeError(f"[H3 Text Encoders] quantized format '{kind}' is not supported by this loader "
                            "(supported: W3A8-W6A8 int, int8, fp8).")
     smoothing = sides.get("pre_quant_scale")
     return weight if smoothing is None else weight * smoothing.float()[None, :]
@@ -227,7 +227,7 @@ def hold(model: nn.Module, path: Path) -> int:
                 continue
             hit = _target(params, key, int(handle.get_slice(key).get_shape()[0]))
             if hit is None:
-                raise RuntimeError(f"[Plato's Key] quantized tensor {key} of {path.name} has no parameter in the model.")
+                raise RuntimeError(f"[H3 Text Encoders] quantized tensor {key} of {path.name} has no parameter in the model.")
             description = _description(handle, layer, metadata_layers) or {}
             entries.setdefault(hit[0], []).append((hit[1], key, description))
         held = 0

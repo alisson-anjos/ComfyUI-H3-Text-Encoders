@@ -121,7 +121,7 @@ Apache 2.0 — see [LICENSE](LICENSE). Inspired by Stanford Hazy Research's [Pla
 
 ## Single quantized files (LatentFlow)
 
-`Plato's Key Load Any HF Text Encoder` also loads one quantized `.safetensors` in ComfyUI's layout, such as
+`Load Text Encoder .safetensors (transformers)` (category loaders) lists every `.safetensors` in `models/text_encoders/` and loads it through transformers (`Plato's Key Load Any HF Text Encoder` lists the quantized ones that name their base model too). It reads one quantized `.safetensors` in ComfyUI's layout, such as
 `qwen4_35b_a3b_w4a8_gptq_ngram_bf16.safetensors` from
 [TE-PK-Minimax-H3](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3) (written by
 [LatentFlow](https://github.com/alisson-anjos/LatentFlow)). Put it in `models/text_encoders/`: it appears in the
