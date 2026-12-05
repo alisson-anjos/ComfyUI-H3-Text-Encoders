@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import struct
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -212,10 +213,38 @@ def filled_parameters(params: Dict[str, nn.Parameter], path: Path) -> set:
 # ------------------------------------------------------------------------------------------------ holding
 
 
-def hold(model: nn.Module, path: Path, source=None) -> int:
-    """Keep the packed matrices of ``path`` in ``model``, expanded only while their module runs. Returns how many."""
+def _open_checkpoint(path: Path):
     from safetensors import safe_open
 
+    # Transformers likewise uses pread on Windows: a copy-on-write map of a
+    # large checkpoint can exhaust the system commit limit before a tensor is read.
+    options = {"backend": "pread"} if sys.platform == "win32" else {}
+    try:
+        return safe_open(str(path), framework="pt", device="cpu", **options)
+    except TypeError as error:
+        if options:
+            raise RuntimeError("Large Windows checkpoints require safetensors >= 0.8.0.") from error
+        raise
+
+
+def _table_rows(source, key: str):
+    return source.get_slice(key) if sys.platform == "win32" else source.get_tensor(key)
+
+
+def _select_rows(table, rows: torch.Tensor) -> torch.Tensor:
+    if isinstance(table, torch.Tensor):
+        if table.dtype in _FLOAT8:
+            return table.view(torch.uint8)[rows].view(table.dtype)
+        return table[rows]
+    unique, inverse = rows.unique(return_inverse=True)
+    chunks = [table[row:row + 1] for row in unique.tolist()]
+    if chunks[0].dtype in _FLOAT8:
+        return torch.cat([chunk.view(torch.uint8) for chunk in chunks])[inverse].view(chunks[0].dtype)
+    return torch.cat(chunks)[inverse]
+
+
+def hold(model: nn.Module, path: Path, source=None, *, packed_experts: bool = False) -> int:
+    """Keep the packed matrices of ``path`` in ``model``, expanded only while their module runs. Returns how many."""
     params = dict(model.named_parameters())
     owners: Dict[str, Tuple[nn.Module, str]] = {}
     for module_name, module in model.named_modules():
@@ -225,7 +254,7 @@ def hold(model: nn.Module, path: Path, source=None) -> int:
     header, _ = read_header(path)
     dense_tables = _dense_tables(header, layers)
     entries: Dict[str, List[Tuple[tuple, str, dict]]] = {}  # parameter -> [(part, key, description)]
-    source_context = nullcontext(source) if source is not None else safe_open(str(path), framework="pt", device="cpu")
+    source_context = nullcontext(source) if source is not None else _open_checkpoint(path)
     with source_context as handle:
         metadata_layers = layers
         for key in handle.keys():
@@ -250,8 +279,12 @@ def hold(model: nn.Module, path: Path, source=None) -> int:
                     scale_key = f"{layer}.weight_scale"
                     if key in dense_tables and scale_key not in header:
                         scale_key = f"{_SHARD.match(key)['table']}.weight_scale"
-                    scale = handle.get_tensor(scale_key) if scale_key in header else None
-                    table.append((part, handle.get_tensor(key), scale))
+                    scale = None
+                    if scale_key in header:
+                        dims = header[scale_key]["shape"]
+                        scale = (handle.get_tensor(scale_key) if not dims or dims == [1]
+                                 else _table_rows(handle, scale_key))
+                    table.append((part, _table_rows(handle, key), scale))
                 _look_up(module, parameter, table)
                 held += len(parts)
                 continue
@@ -273,6 +306,8 @@ def hold(model: nn.Module, path: Path, source=None) -> int:
             plan.append((leaf, shape, dtype, stored))
             module._pk_plan = plan
     for module in {id(m): m for m, _ in owners.values() if hasattr(m, "_pk_plan")}.values():
+        if packed_experts and _install_packed_experts(module):
+            continue
         module.register_forward_pre_hook(_expand_hook, with_kwargs=True)
         module.register_forward_hook(_empty_hook)
     _tables_on_cpu(model)
@@ -288,6 +323,79 @@ def _rowwise(description: dict, handle, key: str) -> bool:
         return False
     rows = handle.get_slice(key).get_shape()[0]
     return tuple(handle.get_slice(scale_key).get_shape()) in {(rows,), (rows, 1)}
+
+
+def _install_packed_experts(module: nn.Module) -> bool:
+    """Use the W4A8 linear kernel directly for Qwen4's fused expert banks."""
+    if type(module).__name__ != "Qwen4MoeTextExperts":
+        return False
+
+    plans = {leaf: stored for leaf, _, _, stored in module._pk_plan}
+    if set(plans) != {"gate_up_proj", "down_proj"}:
+        return False
+    for stored in plans.values():
+        if len(stored) != 1:
+            return False
+        part, _, sides, description = stored[0]
+        if (part or description.get("format") != "asym_w4a8_int8" or "pre_quant_scale" in sides
+                or not {"weight_s_rel", "weight_s_channel"}.issubset(sides)):
+            return False
+    try:
+        from comfy_kitchen.tensor.w4a8_int8 import w4a8_int8_linear
+    except ImportError:
+        return False
+
+    original = module.forward
+    use_kernel = True
+
+    def linear(states, expert, leaf):
+        _, prefix, _, description = plans[leaf][0]
+        buffers = module._buffers
+        return w4a8_int8_linear(
+            states, buffers[f"{prefix}_value"][expert],
+            buffers[f"{prefix}_weight_s_rel"][expert], buffers[f"{prefix}_weight_s_channel"][expert],
+            codebook=buffers.get(f"{prefix}_weight_codebook"),
+            group_size=int(description.get("group_size", 16)),
+            convrot_groupsize=int(description.get("convrot_groupsize", 256)),
+            out_dtype=states.dtype,
+        )
+
+    def forward(hidden_states, top_k_index, top_k_weights):
+        nonlocal use_kernel
+        if use_kernel and hidden_states.is_cuda and hidden_states.dtype in (torch.float16, torch.bfloat16):
+            try:
+                experts, order = top_k_index.flatten().sort()
+                counts = experts.bincount(minlength=module.num_experts).tolist()
+                weights = top_k_weights.flatten()[order]
+                tokens = order // top_k_index.shape[-1]
+                output = torch.zeros_like(hidden_states)
+                start = 0
+                for expert, count in enumerate(counts):
+                    stop = start + count
+                    if count and expert < module.num_experts:
+                        indices = tokens[start:stop]
+                        gate, up = linear(hidden_states[indices], expert, "gate_up_proj").chunk(2, dim=-1)
+                        values = linear(module.act_fn(gate) * up, expert, "down_proj")
+                        output.index_add_(0, indices, (values * weights[start:stop, None]).to(output.dtype))
+                    start = stop
+                return output
+            except torch.OutOfMemoryError:
+                raise
+            except (RuntimeError, ValueError, NotImplementedError) as error:
+                import logging
+
+                logging.getLogger(__name__).warning("Qwen4 W4A8 expert kernel unavailable: %s", error)
+                use_kernel = False
+
+        args = (hidden_states, top_k_index, top_k_weights)
+        try:
+            _expand_hook(module, args, {})
+            return original(*args)
+        finally:
+            _empty_hook(module, args, None)
+
+    module.forward = forward
+    return True
 
 
 def _routed(args, kwargs, banks: int) -> Optional[torch.Tensor]:
@@ -328,10 +436,11 @@ def _empty_hook(module: nn.Module, _args, _output) -> None:
 def _look_up(module: nn.Embedding, parameter: nn.Parameter, parts) -> None:
     """Keep the original shards and gather only the requested rows."""
     parts = sorted(parts, key=lambda item: item[0][0].start if item[0] else 0)
-    shard_rows, width = parts[0][1].shape
-    if sum(value.shape[0] for _, value, _ in parts) != parameter.shape[0] or any(
-        value.shape[1] != width or (part[0].start if part else 0) != index * shard_rows
-        for index, (part, value, _) in enumerate(parts)
+    shapes = [value.shape if isinstance(value, torch.Tensor) else value.get_shape() for _, value, _ in parts]
+    shard_rows, width = shapes[0]
+    if sum(shape[0] for shape in shapes) != parameter.shape[0] or any(
+        shape[1] != width or (part[0].start if part else 0) != index * shard_rows
+        for index, ((part, _, _), shape) in enumerate(zip(parts, shapes))
     ):
         raise RuntimeError("[H3 Text Encoders] Incomplete or inconsistent embedding table shards.")
 
@@ -345,13 +454,10 @@ def _look_up(module: nn.Embedding, parameter: nn.Parameter, parts) -> None:
             _, values, scales = parts[shard_id]
             positions = (shard_ids == shard_id).nonzero(as_tuple=True)[0]
             rows = indices[positions] - shard_id * shard_rows
-            if values.dtype in _FLOAT8:
-                # CPU advanced indexing supports bytes, including the raw FP8 storage.
-                selected = values.view(torch.uint8)[rows].view(values.dtype)
-            else:
-                selected = values[rows]
+            selected = _select_rows(values, rows)
             if scales is not None:
-                scale = scales if scales.numel() == 1 else scales[rows].reshape(-1, 1)
+                scalar = isinstance(scales, torch.Tensor) and scales.numel() == 1
+                scale = scales if scalar else _select_rows(scales, rows).reshape(-1, 1)
                 selected = selected.float() * scale.float()
             result[positions] = selected.to(dtype)
         return result.reshape(*ids.shape, width)
@@ -388,9 +494,8 @@ def _replace_forward(module: nn.Embedding, parameter: nn.Parameter, rows_of: Cal
 # ------------------------------------------------------------------------------------------------ loading
 
 
-def from_pretrained(factory, folder: Path, path: Path, dtype: torch.dtype):
+def from_pretrained(factory, folder: Path, path: Path, dtype: torch.dtype, *, packed_experts: bool = False):
     """Load regular tensors with Transformers and attach packed weights and tables separately."""
-    from safetensors import safe_open
     from transformers import AutoConfig, PreTrainedModel
     from transformers.models.auto.auto_factory import _get_model_class
 
@@ -414,7 +519,7 @@ def from_pretrained(factory, folder: Path, path: Path, dtype: torch.dtype):
         if type(config) not in factory._model_mapping:
             raise ValueError(f"{factory.__name__} does not support {type(config).__name__}")
         model_class = _get_model_class(config, factory._model_mapping)
-        with safe_open(str(path), framework="pt", device="cpu") as source:
+        with _open_checkpoint(path) as source:
             weights = {
                 key: source.get_slice(key)
                 for key in header
@@ -423,7 +528,7 @@ def from_pretrained(factory, folder: Path, path: Path, dtype: torch.dtype):
                 and not (key.rsplit(".", 1)[-1] in _SIDES and key.rsplit(".", 1)[0] in layers)
             }
             model = model_class.from_pretrained(None, config=config, state_dict=weights, dtype=dtype)
-            hold(model, path, source)
+            hold(model, path, source, packed_experts=packed_experts)
     finally:
         if original is not None:
             PreTrainedModel._initialize_missing_keys = original

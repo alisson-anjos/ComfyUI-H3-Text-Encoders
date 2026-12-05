@@ -1346,10 +1346,12 @@ class _HFPlatosKeyCLIP:
         vis_lora_scale: float = 1.0,
         quantized_file: Optional[str] = None,
         encoder_device: str = "auto",
+        packed_experts: bool = False,
     ):
         self.model_id = model_id
         self.quantized_file = quantized_file
         self.encoder_device = encoder_device
+        self.packed_experts = packed_experts
         self.key = key
         self.strength = float(strength)
         self.dtype_str = dtype_str
@@ -1388,6 +1390,7 @@ class _HFPlatosKeyCLIP:
             vis_lora_scale=self.vis_lora_scale,
             quantized_file=self.quantized_file,
             encoder_device=self.encoder_device,
+            packed_experts=self.packed_experts,
         )
         c._tok = self._tok
         c._proc = self._proc
@@ -1475,7 +1478,8 @@ class _HFPlatosKeyCLIP:
         last = None
         for factory in factories:
             try:
-                return quantized_loader.from_pretrained(factory, Path(self.model_id), Path(self.quantized_file), tdtype)
+                return quantized_loader.from_pretrained(factory, Path(self.model_id), Path(self.quantized_file), tdtype,
+                                                        packed_experts=self.packed_experts)
             except ValueError as exc:  # this class does not take the configuration: try the next one
                 last = exc
         raise RuntimeError(f"[Plato's Key] transformers has no model class for {self.quantized_file}: {last}")
@@ -1952,6 +1956,10 @@ class PlatosKeyHFTextEncoderLoader:
                     "default": "auto",
                     "tooltip": "Auto uses CUDA when available. CPU encodes text and reference images in system RAM without using GPU VRAM for the encoder.",
                 }),
+                "packed_experts": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Experimental CUDA path for compatible Qwen4 W4A8 expert weights. Uses quantized matrix multiplication when supported.",
+                }),
                 "hf_download_repo": (
                     "STRING",
                     {
@@ -1999,6 +2007,7 @@ class PlatosKeyHFTextEncoderLoader:
         vision_lora_strength: float = 1.0,
         base_model_repo: str = "",
         encoder_device: str = "auto",
+        packed_experts: bool = False,
     ) -> Tuple[Any]:
         dl_repo = (hf_download_repo or hf_repo_id_override or "").strip()
         quantized_file = None
@@ -2051,6 +2060,7 @@ class PlatosKeyHFTextEncoderLoader:
             vis_lora_scale=vis_lora_scale * float(vision_lora_strength),
             quantized_file=quantized_file,
             encoder_device=encoder_device,
+            packed_experts=packed_experts,
         )
         return (clip,)
 

@@ -135,6 +135,11 @@ dropdown when its metadata names the model it came from; otherwise set `base_mod
 - Set `encoder_device` to `cpu` to run text and reference-image encoding in system RAM without using GPU VRAM for
   the encoder. This can take considerably longer than CUDA. The H3 sampler still uses its own device.
   With `encoder_device = auto`, `offload_to_cpu` moves the encoder back to RAM after encoding on CUDA.
+- Enable `packed_experts` to try direct W4A8 expert matmuls on CUDA with compatible Qwen4 single-file
+  checkpoints. This experimental option is off by default. It leaves the Plato’s Key projection and adapter strengths
+  in place. The encoder uses the standard expert path on CPU or when the quantized kernel is unavailable.
+- On Windows, the single-file loader uses direct reads with safetensors 0.8.0 or later. This avoids
+  mapping the entire checkpoint into the system commit limit. The n-gram lookup still reads only the needed rows.
 - Decoding uses comfy-kitchen (installed with ComfyUI).
 - Qwen4 needs transformers from source until a release supports it:
   `pip install -U git+https://github.com/huggingface/transformers` (and `flash-linear-attention` for speed).
