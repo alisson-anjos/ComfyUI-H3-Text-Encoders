@@ -25,6 +25,7 @@ import os
 import re
 import struct
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -1162,6 +1163,31 @@ class Qwen4TransformerBlock(nn.Module):
         return x
 
 
+@contextmanager
+def _stream_module(mod: nn.Module, device: torch.device):
+    """Temporarily move ``mod`` to ``device`` and restore its original CPU tensors with zero GPU->CPU copy."""
+    saved_params = []
+    saved_buffers = []
+    for m in mod.modules():
+        if isinstance(m, LazyShardedHostEmbedding):
+            continue
+        for k, p in m._parameters.items():
+            if p is not None:
+                saved_params.append((m, k, p, p.data))
+        for k, b in m._buffers.items():
+            if b is not None:
+                saved_buffers.append((m, k, b))
+    mod.to(device)
+    try:
+        yield
+    finally:
+        for m, k, p, orig_data in saved_params:
+            p.data = orig_data
+            m._parameters[k] = p
+        for m, k, b in saved_buffers:
+            m._buffers[k] = b
+
+
 class Qwen4Transformer(nn.Module):
     def __init__(self, config: Qwen4Config, device=None, dtype=None, ops=None):
         super().__init__()
@@ -1194,16 +1220,25 @@ class Qwen4Transformer(nn.Module):
         output_layers: Optional[Sequence[int]] = None,
         dtype: Optional[torch.dtype] = None,
         stream_merge: str = "mean",
+        stream_device: Optional[torch.device] = None,
     ) -> Dict[int, torch.Tensor]:
         """Run Qwen4 trunk and return ``{layer_idx: [B, S, hidden_size]}``.
 
         ``layer_idx == 0`` is the embedding output; ``1..N-1`` are after layer ``idx - 1``;
         ``N`` is the final output after ``hyper_connection_mixer``.
         Stops early once ``max(output_layers)`` has been collected.
+        When ``stream_device`` is set, moves one block (~0.5 GB) at a time to ``stream_device``
+        so 8/12/16 GB GPUs run Qwen4-35B-A3B using CUDA W4A8 kernels in ~1.5 GB VRAM.
         """
         from comfy.ldm.modules.attention import optimized_attention_for_device
 
-        h_emb = embeds if embeds is not None else self.embed_tokens(input_ids, out_dtype=dtype)
+        if embeds is not None:
+            h_emb = embeds
+        elif stream_device is not None:
+            with _stream_module(self.embed_tokens, stream_device):
+                h_emb = self.embed_tokens(input_ids.to(stream_device), out_dtype=dtype)
+        else:
+            h_emb = self.embed_tokens(input_ids, out_dtype=dtype)
         batch_size, seq_len, hidden = h_emb.shape
 
         if position_ids is None:
@@ -1258,19 +1293,34 @@ class Qwen4Transformer(nn.Module):
                 collected[i] = h_emb if i == 0 else _collapse(res_hc)
             if i >= max_want:
                 return collected
-            res_hc = layer(
-                res_hc,
-                attention_mask=mask,
-                freqs_cis=freqs_cis,
-                optimized_attention=optimized_attention,
-                position_ids=position_ids,
-                input_ids=input_ids,
-            )
+            if stream_device is not None:
+                with _stream_module(layer, stream_device):
+                    res_hc = layer(
+                        res_hc,
+                        attention_mask=mask,
+                        freqs_cis=freqs_cis,
+                        optimized_attention=optimized_attention,
+                        position_ids=position_ids,
+                        input_ids=input_ids,
+                    )
+            else:
+                res_hc = layer(
+                    res_hc,
+                    attention_mask=mask,
+                    freqs_cis=freqs_cis,
+                    optimized_attention=optimized_attention,
+                    position_ids=position_ids,
+                    input_ids=input_ids,
+                )
             if pbar is not None:
                 pbar.update(1)
 
         if num_layers in want:
-            out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
+            if stream_device is not None:
+                with _stream_module(self.hyper_connection_mixer, stream_device):
+                    out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
+            else:
+                out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
             collected[num_layers] = out
         return collected
 

@@ -1550,16 +1550,32 @@ class _HFPlatosKeyCLIP:
             return _inject_h3_token0_sink(conditioning, self.key.d_target, strength=self.strength)
         return conditioning
 
-    def _encode_qwen4_native_vision(self, full_text: str, pil_imgs: list, device: torch.device):
+    def _use_qwen4_stream(self, device: torch.device) -> bool:
+        if not self._is_qwen4_native or device.type != "cuda":
+            return False
+        if self.encoder_device == "cuda_stream":
+            return True
+        if self.encoder_device == "auto":
+            try:
+                free_bytes, _ = torch.cuda.mem_get_info(device)
+                return free_bytes < (22 << 30)  # < 22 GiB free VRAM -> stream 1 layer (~0.5 GB) at a time
+            except Exception:
+                return False
+        return False
+
+    def _encode_qwen4_native_vision(self, full_text: str, pil_imgs: list, device: torch.device, stream: bool = False):
         import json
+        from contextlib import nullcontext
         import numpy as _np
         from comfy.text_encoders import qwen_vl
+        from . import qwen4_native
 
         img_tensors = [
             torch.from_numpy(_np.array(im)).float().div_(255.0).unsqueeze(0)
             for im in pil_imgs
         ]
-        with torch.no_grad(), _apply_vis_lora_hooks(self._model, self.vis_lora_pairs, self.vis_lora_scale):
+        vis_ctx = qwen4_native._stream_module(self._model.visual, device) if (stream and self._model.visual is not None) else nullcontext()
+        with vis_ctx, torch.no_grad(), _apply_vis_lora_hooks(self._model, self.vis_lora_pairs, self.vis_lora_scale):
             vis_embeds, grids = self._model.encode_images(img_tensors, device)
 
         merge = int(self._model.visual.spatial_merge_size)
@@ -1587,7 +1603,9 @@ class _HFPlatosKeyCLIP:
         image_mask = (ids[0] == image_token_id)
 
         flat_vis = torch.cat([v.reshape(-1, v.shape[-1]) for v in vis_embeds], dim=0)
-        h_emb = self._backbone.embed_tokens(ids, out_dtype=self._model.dtype)
+        emb_ctx = qwen4_native._stream_module(self._backbone.embed_tokens, device) if stream else nullcontext()
+        with emb_ctx:
+            h_emb = self._backbone.embed_tokens(ids, out_dtype=self._model.dtype)
         h_emb = h_emb.clone()
         h_emb[0, image_mask] = flat_vis.to(device=h_emb.device, dtype=h_emb.dtype)
 
@@ -1602,6 +1620,7 @@ class _HFPlatosKeyCLIP:
                 output_layers=layers,
                 dtype=self._model.dtype,
                 stream_merge="mean",
+                stream_device=device if stream else None,
             )
         num_layers = len(self._backbone.layers)
         norm_layers = [(li if li >= 0 else num_layers + 1 + li) for li in layers]
@@ -1621,7 +1640,7 @@ class _HFPlatosKeyCLIP:
             return _inject_h3_token0_sink(conditioning, self.key.d_target, strength=self.strength)
         return conditioning
 
-    def _run_text_hidden_states(self, ids: torch.Tensor, mask: torch.Tensor, output_layers: Optional[List[int]] = None):
+    def _run_text_hidden_states(self, ids: torch.Tensor, mask: torch.Tensor, output_layers: Optional[List[int]] = None, stream_device: Optional[torch.device] = None):
         if self._is_qwen4_native:
             collected = self._backbone(
                 input_ids=ids,
@@ -1629,6 +1648,7 @@ class _HFPlatosKeyCLIP:
                 output_layers=output_layers,
                 dtype=self._model.dtype,
                 stream_merge="mean",
+                stream_device=stream_device,
             )
             num_layers = len(self._backbone.layers)
             return tuple(collected.get(i) for i in range(num_layers + 1))
@@ -1650,7 +1670,8 @@ class _HFPlatosKeyCLIP:
         images_in = tokens.get("images") if isinstance(tokens, dict) else None
         pic_lbl = tokens.get("picture_label", "<Picture %d>: ") if isinstance(tokens, dict) else "<Picture %d>: "
         self._ensure_loaded()
-        device = torch.device("cuda" if self.encoder_device == "auto" and torch.cuda.is_available() else "cpu")
+        device = torch.device("cuda" if self.encoder_device in ("auto", "cuda_stream") and torch.cuda.is_available() else "cpu")
+        use_stream = self._use_qwen4_stream(device)
 
         # VLM Vision path for HuggingFace models (Gemma 4 26B-A4B, Inkling-2-Mini, Qwen 3.5 0.8B)
         has_ref_visuals = bool(
@@ -1686,10 +1707,11 @@ class _HFPlatosKeyCLIP:
                         pil_imgs.append(im.convert("RGB"))
                 if pil_imgs:
                     full_text = vis_tpl.format(text)
-                    self._model.to(device)
+                    if not use_stream:
+                        self._model.to(device)
                     try:
                         if self._is_qwen4_native:
-                            return self._encode_qwen4_native_vision(full_text, pil_imgs, device)
+                            return self._encode_qwen4_native_vision(full_text, pil_imgs, device, stream=use_stream)
                         inputs = self._proc(text=full_text, images=pil_imgs, return_tensors="pt")
                         ids_list = inputs["input_ids"][0].tolist()
                         if isinstance(self._proc, _Qwen4ImageProcessor):
@@ -1765,7 +1787,9 @@ class _HFPlatosKeyCLIP:
                     finally:
                         self._release_memory(device)
 
-        self._backbone.to(device)
+        if not use_stream:
+            self._backbone.to(device)
+        stream_dev = device if use_stream else None
         try:
             # Raw unpatched mode (`key is None`) — used by `PlatosKeyCalibrateCLIP` to calibrate ANY HF LLM/VLM!
             if self.key is None:
@@ -1774,7 +1798,7 @@ class _HFPlatosKeyCLIP:
                 ids = enc["input_ids"].to(device)
                 mask = enc["attention_mask"].to(device)
                 want = None if self._return_all_layers else [-1]
-                all_hs = self._run_text_hidden_states(ids, mask, output_layers=want)
+                all_hs = self._run_text_hidden_states(ids, mask, output_layers=want, stream_device=stream_dev)
                 valid = mask[0].bool().cpu() & (~spec)
                 if not valid.any():
                     valid = mask[0].bool().cpu()
@@ -1804,7 +1828,7 @@ class _HFPlatosKeyCLIP:
                     else:
                         l_idx = [int(self.key.metadata.get("donor_layer") or self.key.metadata.get("tap_layer") or -1)]
                     with _apply_te_lora_hooks(self._backbone, self.te_lora_pairs, self.te_lora_scale):
-                        all_hs = self._run_text_hidden_states(ids, mask, output_layers=l_idx)
+                        all_hs = self._run_text_hidden_states(ids, mask, output_layers=l_idx, stream_device=stream_dev)
                     sel = [idx + offset for idx in q_last]
                     if layers_meta:
                         h = torch.cat([all_hs[idx][0, sel].float().cpu() for idx in l_idx], dim=-1).unsqueeze(0)
@@ -1833,7 +1857,7 @@ class _HFPlatosKeyCLIP:
             else:
                 l_idx = [int(self.key.metadata.get("donor_layer") or self.key.metadata.get("tap_layer") or -1)]
             with _apply_te_lora_hooks(self._backbone, self.te_lora_pairs, self.te_lora_scale):
-                all_hs = self._run_text_hidden_states(ids, mask, output_layers=l_idx)
+                all_hs = self._run_text_hidden_states(ids, mask, output_layers=l_idx, stream_device=stream_dev)
             valid = mask[0].bool().cpu() & (~spec)
             if not valid.any():
                 valid = mask[0].bool().cpu()
@@ -2084,9 +2108,9 @@ class PlatosKeyHFTextEncoderLoader:
                 ),
             },
             "optional": {
-                "encoder_device": (["auto", "cpu"], {
+                "encoder_device": (["auto", "cuda_stream", "cpu"], {
                     "default": "auto",
-                    "tooltip": "Auto uses CUDA when available. CPU encodes text and reference images in system RAM without using GPU VRAM for the encoder.",
+                    "tooltip": "Auto uses full CUDA on 24GB+ GPUs and automatically streams 1 layer at a time (~1.5 GB VRAM) on 8-16GB GPUs. cuda_stream forces layer-by-layer GPU streaming. cpu runs entirely in system RAM (0 VRAM).",
                 }),
                 "unload_after_encode": ("BOOLEAN", {
                     "default": False,

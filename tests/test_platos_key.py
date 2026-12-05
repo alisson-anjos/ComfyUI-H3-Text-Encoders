@@ -385,6 +385,23 @@ class TestPlatosKey(unittest.TestCase):
 
         self.assertEqual(nodes_mod._extract_donor_offsets(_Wrapper(), "Olá ação"), [(0, 3), (3, 7)])
 
+    def test_stream_module_restores_original_cpu_storage(self) -> None:
+        from qwen4_native import _stream_module
+
+        mod = torch.nn.Sequential(torch.nn.Linear(8, 4), torch.nn.LayerNorm(4))
+        mod.register_buffer("scale", torch.ones(4))
+        orig_ptrs = {k: p.data.data_ptr() for k, p in mod.named_parameters()}
+        orig_buf_ptr = mod.scale.data_ptr()
+        target = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        with _stream_module(mod, target):
+            out = mod(torch.zeros(2, 8, device=target))
+            self.assertEqual(out.device.type, target.type)
+        for k, p in mod.named_parameters():
+            self.assertEqual(p.device.type, "cpu")
+            self.assertEqual(p.data.data_ptr(), orig_ptrs[k])
+        self.assertEqual(mod.scale.device.type, "cpu")
+        self.assertEqual(mod.scale.data_ptr(), orig_buf_ptr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
