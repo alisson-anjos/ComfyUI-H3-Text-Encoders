@@ -1367,6 +1367,7 @@ class _HFPlatosKeyCLIP:
         self._proc = None
         self._model = None
         self._backbone = None
+        self._is_qwen4_native = False
         self._return_all_layers = False
 
     @property
@@ -1396,14 +1397,37 @@ class _HFPlatosKeyCLIP:
         c._proc = self._proc
         c._model = self._model
         c._backbone = self._backbone
+        c._is_qwen4_native = self._is_qwen4_native
         return c
 
     def _ensure_loaded(self):
         if self._backbone is not None:
             return
-        from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
         dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
         tdtype = dtype_map.get(self.dtype_str, torch.bfloat16)
+
+        # Native ComfyUI-ops Qwen4 path (no transformers model classes, lazy n-gram table, packed W4A8 ops)
+        if self.quantized_file:
+            from . import qwen4_native
+
+            qpath = Path(self.quantized_file)
+            if qwen4_native.is_qwen4_safetensors(qpath):
+                cfg_dir = Path(self.model_id) if self.model_id and Path(self.model_id).is_dir() else None
+                self._tok = qwen4_native.load_qwen4_tokenizer(str(cfg_dir) if cfg_dir else None, qpath)
+                if self._tok.pad_token_id is None:
+                    self._tok.pad_token = self._tok.eos_token or self._tok.unk_token
+                m = qwen4_native.load_qwen4_native(
+                    qpath,
+                    dtype=tdtype,
+                    load_vision=(self.vision_proj is not None),
+                    config_dir=cfg_dir,
+                )
+                self._model = m
+                self._backbone = m.model
+                self._is_qwen4_native = True
+                return
+
+        from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
         remote = self.trust_remote_code and not self.quantized_file  # a quantized file's folder never carries code
         try:
             self._tok = AutoTokenizer.from_pretrained(self.model_id, use_fast=True, trust_remote_code=remote)
@@ -1523,6 +1547,91 @@ class _HFPlatosKeyCLIP:
             return _inject_h3_token0_sink(conditioning, self.key.d_target, strength=self.strength)
         return conditioning
 
+    def _encode_qwen4_native_vision(self, full_text: str, pil_imgs: list, device: torch.device):
+        import json
+        import numpy as _np
+        from comfy.text_encoders import qwen_vl
+
+        img_tensors = [
+            torch.from_numpy(_np.array(im)).float().div_(255.0).unsqueeze(0)
+            for im in pil_imgs
+        ]
+        with torch.no_grad(), _apply_vis_lora_hooks(self._model, self.vis_lora_pairs, self.vis_lora_scale):
+            vis_embeds, grids = self._model.encode_images(img_tensors, device)
+
+        merge = int(self._model.visual.spatial_merge_size)
+        counts = [int(g.prod().item()) // (merge * merge) for g in grids]
+        image_token_id = int(self._model.config.ple_image_token_id)
+        token_ids = self._tok(full_text, add_special_tokens=False)["input_ids"]
+        if token_ids.count(image_token_id) != len(counts):
+            raise RuntimeError("Qwen4 image placeholders do not match the reference images.")
+
+        expanded: List[int] = []
+        embeds_info = []
+        img_idx = 0
+        for tok_id in token_ids:
+            if tok_id == image_token_id:
+                start_pos = len(expanded)
+                n_tok = counts[img_idx]
+                expanded.extend([tok_id] * n_tok)
+                embeds_info.append({"type": "image", "index": start_pos, "size": n_tok, "extra": grids[img_idx]})
+                img_idx += 1
+            else:
+                expanded.append(tok_id)
+
+        ids = torch.tensor([expanded], dtype=torch.long, device=device)
+        mask = torch.ones_like(ids)
+        image_mask = (ids[0] == image_token_id)
+
+        flat_vis = torch.cat([v.reshape(-1, v.shape[-1]) for v in vis_embeds], dim=0)
+        h_emb = self._backbone.embed_tokens(ids, out_dtype=self._model.dtype)
+        h_emb = h_emb.clone()
+        h_emb[0, image_mask] = flat_vis.to(device=h_emb.device, dtype=h_emb.dtype)
+
+        pos_ids = qwen_vl.qwen2vl_mrope_position_ids(embeds_info, ids.shape[1], device)
+        layers = json.loads(self.key.metadata["donor_layers"])
+        with torch.no_grad(), _apply_te_lora_hooks(self._backbone, self.te_lora_pairs, self.te_lora_scale):
+            collected = self._backbone(
+                input_ids=ids,
+                attention_mask=mask,
+                embeds=h_emb,
+                position_ids=pos_ids,
+                output_layers=layers,
+                dtype=self._model.dtype,
+                stream_merge="mean",
+            )
+        num_layers = len(self._backbone.layers)
+        norm_layers = [(li if li >= 0 else num_layers + 1 + li) for li in layers]
+        text = torch.cat([collected[i].float() for i in norm_layers], dim=-1).cpu()
+        result = apply_platos_key(text, self.key, strength=self.strength)
+        rotation, donor_mean, target_mean = self.vision_proj
+        if flat_vis.shape != (int(image_mask.sum()), rotation.shape[0]):
+            raise RuntimeError("Qwen4 vision tokens do not match the reference placeholders or the Plato's Key.")
+        image_states = flat_vis.float().cpu()
+        image_mask_cpu = image_mask.cpu()
+        result[:, image_mask_cpu] = (((image_states - donor_mean.float()) @ rotation.float()) *
+                                     self.strength + target_mean.float()).to(result.dtype)
+        tags = (~image_mask_cpu).long().unsqueeze(0)
+        conditioning = [[result, {"pooled_output": torch.zeros((1, self.key.d_target), dtype=result.dtype),
+                                  "minimax_token_tags": tags}]]
+        if self.inject_token0_sink:
+            return _inject_h3_token0_sink(conditioning, self.key.d_target, strength=self.strength)
+        return conditioning
+
+    def _run_text_hidden_states(self, ids: torch.Tensor, mask: torch.Tensor, output_layers: Optional[List[int]] = None):
+        if self._is_qwen4_native:
+            collected = self._backbone(
+                input_ids=ids,
+                attention_mask=mask,
+                output_layers=output_layers,
+                dtype=self._model.dtype,
+                stream_merge="mean",
+            )
+            num_layers = len(self._backbone.layers)
+            return tuple(collected.get(i) for i in range(num_layers + 1))
+        out = self._backbone(input_ids=ids, attention_mask=mask, output_hidden_states=True, use_cache=False)
+        return _merge_streams(out.hidden_states)
+
     def tokenize(self, text: str, **kwargs):
         return {
             "hf_text": str(text),
@@ -1545,7 +1654,7 @@ class _HFPlatosKeyCLIP:
             (isinstance(ref_items_in, list) and any(isinstance(it, dict) and it.get("type") == "image" and it.get("data") is not None for it in ref_items_in))
             or (isinstance(images_in, list) and any(im is not None for im in images_in))
         )
-        if has_ref_visuals and self.vision_proj is not None and self._proc is not None and hasattr(self._backbone, "layers"):
+        if has_ref_visuals and self.vision_proj is not None and (self._is_qwen4_native or self._proc is not None) and hasattr(self._backbone, "layers"):
             from PIL import Image as _PILImage
             import numpy as _np
             v_arch = self.key.metadata.get("vision_arch", "").lower()
@@ -1576,6 +1685,8 @@ class _HFPlatosKeyCLIP:
                     full_text = vis_tpl.format(text)
                     self._model.to(device)
                     try:
+                        if self._is_qwen4_native:
+                            return self._encode_qwen4_native_vision(full_text, pil_imgs, device)
                         inputs = self._proc(text=full_text, images=pil_imgs, return_tensors="pt")
                         ids_list = inputs["input_ids"][0].tolist()
                         if isinstance(self._proc, _Qwen4ImageProcessor):
@@ -1661,8 +1772,8 @@ class _HFPlatosKeyCLIP:
                 spec = enc.pop("special_tokens_mask")[0].bool()
                 ids = enc["input_ids"].to(device)
                 mask = enc["attention_mask"].to(device)
-                out = self._backbone(input_ids=ids, attention_mask=mask, output_hidden_states=True, use_cache=False)
-                all_hs = _merge_streams(out.hidden_states)
+                want = None if self._return_all_layers else [-1]
+                all_hs = self._run_text_hidden_states(ids, mask, output_layers=want)
                 valid = mask[0].bool().cpu() & (~spec)
                 if not valid.any():
                     valid = mask[0].bool().cpu()
@@ -1685,18 +1796,19 @@ class _HFPlatosKeyCLIP:
                     offset = 1 if use_bos else 0
                     ids = torch.tensor([full_seq], dtype=torch.long, device=device)
                     mask = torch.ones_like(ids)
-                    with _apply_te_lora_hooks(self._backbone, self.te_lora_pairs, self.te_lora_scale):
-                        out = self._backbone(input_ids=ids, attention_mask=mask, output_hidden_states=True, use_cache=False)
-                    all_hs = _merge_streams(out.hidden_states)
-                    sel = [idx + offset for idx in q_last]
                     layers_meta = self.key.metadata.get("donor_layers")
                     if layers_meta:
                         import json as _json
                         l_idx = [int(v) for v in _json.loads(layers_meta)]
+                    else:
+                        l_idx = [int(self.key.metadata.get("donor_layer") or self.key.metadata.get("tap_layer") or -1)]
+                    with _apply_te_lora_hooks(self._backbone, self.te_lora_pairs, self.te_lora_scale):
+                        all_hs = self._run_text_hidden_states(ids, mask, output_layers=l_idx)
+                    sel = [idx + offset for idx in q_last]
+                    if layers_meta:
                         h = torch.cat([all_hs[idx][0, sel].float().cpu() for idx in l_idx], dim=-1).unsqueeze(0)
                     else:
-                        tap = int(self.key.metadata.get("donor_layer") or self.key.metadata.get("tap_layer") or -1)
-                        h = all_hs[tap][0, sel].float().cpu().unsqueeze(0)
+                        h = all_hs[l_idx[0]][0, sel].float().cpu().unsqueeze(0)
                     mapped = apply_platos_key(h, self.key, strength=self.strength)
                     meta = {
                         "pooled_output": torch.zeros((1, self.key.d_target), dtype=mapped.dtype),
@@ -1713,21 +1825,22 @@ class _HFPlatosKeyCLIP:
             raw_offs = enc.pop("offset_mapping")[0].tolist() if "offset_mapping" in enc else None
             ids = enc["input_ids"].to(device)
             mask = enc["attention_mask"].to(device)
-            with _apply_te_lora_hooks(self._backbone, self.te_lora_pairs, self.te_lora_scale):
-                out = self._backbone(input_ids=ids, attention_mask=mask, output_hidden_states=True, use_cache=False)
-            all_hs = _merge_streams(out.hidden_states)
-            valid = mask[0].bool().cpu() & (~spec)
-            if not valid.any():
-                valid = mask[0].bool().cpu()
-
             layers_meta = self.key.metadata.get("donor_layers")
             if layers_meta:
                 import json as _json
                 l_idx = [int(v) for v in _json.loads(layers_meta)]
+            else:
+                l_idx = [int(self.key.metadata.get("donor_layer") or self.key.metadata.get("tap_layer") or -1)]
+            with _apply_te_lora_hooks(self._backbone, self.te_lora_pairs, self.te_lora_scale):
+                all_hs = self._run_text_hidden_states(ids, mask, output_layers=l_idx)
+            valid = mask[0].bool().cpu() & (~spec)
+            if not valid.any():
+                valid = mask[0].bool().cpu()
+
+            if layers_meta:
                 h = torch.cat([all_hs[idx][0].float().cpu()[valid] for idx in l_idx], dim=-1).unsqueeze(0)
             else:
-                tap = int(self.key.metadata.get("donor_layer") or self.key.metadata.get("tap_layer") or -1)
-                h = all_hs[tap][0].float().cpu()[valid].unsqueeze(0)
+                h = all_hs[l_idx[0]][0].float().cpu()[valid].unsqueeze(0)
 
             mapped = apply_platos_key(h, self.key, strength=self.strength)
             meta = {
@@ -2018,16 +2131,22 @@ class PlatosKeyHFTextEncoderLoader:
             if text_encoder.strip().startswith("hf:"):
                 resolved_model = _validate_and_download_hf_repo(resolved_model)
             elif Path(resolved_model).is_file() and resolved_model.endswith(".safetensors"):
+                from . import qwen4_native
                 from .quantized_loader import base_model, config_folder
 
                 path = Path(resolved_model)
-                repo = (base_model_repo or "").strip() or base_model(path)
-                if not repo:
-                    raise ValueError(
-                        f"[Plato's Key] '{path.name}' does not name the model it came from: set base_model_repo to the "
-                        "HuggingFace repo its configuration and tokenizer come from (e.g. 'Qwen/Qwen4-35B-A3B').")
-                quantized_file = str(path)
-                resolved_model = str(config_folder(path, repo))
+                if qwen4_native.is_qwen4_safetensors(path):
+                    quantized_file = str(path)
+                    local_hf = path.parent / f".{path.stem}.hf"
+                    resolved_model = str(local_hf) if local_hf.is_dir() else ""
+                else:
+                    repo = (base_model_repo or "").strip() or base_model(path)
+                    if not repo:
+                        raise ValueError(
+                            f"[Plato's Key] '{path.name}' does not name the model it came from: set base_model_repo to the "
+                            "HuggingFace repo its configuration and tokenizer come from (e.g. 'Qwen/Qwen4-35B-A3B').")
+                    quantized_file = str(path)
+                    resolved_model = str(config_folder(path, repo))
             elif Path(resolved_model).exists() and not (Path(resolved_model) / "config.json").is_file():
                 raise ValueError(
                     f"[Plato's Key] '{text_encoder}' is not a HuggingFace model folder (no config.json), so this loader "
