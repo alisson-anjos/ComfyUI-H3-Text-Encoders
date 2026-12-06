@@ -385,11 +385,23 @@ def _forced_qwen_encode(text: str, donor_tok: Any) -> Optional[Tuple[List[int], 
     d_seq: List[int] = []
     q_last: List[int] = []
     fallback_space = _enc_piece(" ") or [0]
+    pending_ids: List[int] = []
     for tid in q_ids:
-        piece = qtok.decode([tid])
+        pending_ids.append(tid)
+        piece = qtok.decode(pending_ids)
+        if "\ufffd" in piece and len(pending_ids) < 4:
+            continue
         d_sub = _enc_piece(piece) or fallback_space
         d_seq.extend(d_sub)
-        q_last.append(len(d_seq) - 1)
+        last_idx = len(d_seq) - 1
+        q_last.extend([last_idx] * len(pending_ids))
+        pending_ids = []
+    if pending_ids:
+        piece = qtok.decode(pending_ids)
+        d_sub = _enc_piece(piece) or fallback_space
+        d_seq.extend(d_sub)
+        last_idx = len(d_seq) - 1
+        q_last.extend([last_idx] * len(pending_ids))
     return d_seq, q_last
 
 
@@ -1624,13 +1636,27 @@ class _HFPlatosKeyCLIP:
         merge = int(self._model.visual.spatial_merge_size)
         counts = [int(g.prod().item()) // (merge * merge) for g in grids]
         image_token_id = int(self._model.config.ple_image_token_id)
-        try:
-            enc_full = self._tok(full_text, add_special_tokens=False, return_offsets_mapping=True)
-            token_ids = enc_full["input_ids"]
-            raw_offsets = enc_full.get("offset_mapping")
-        except Exception:
-            token_ids = self._tok(full_text, add_special_tokens=False)["input_ids"]
-            raw_offsets = None
+        use_forced_seg = (self.key.metadata.get("alignment") == "forced_qwen_seg")
+        forced_prompt_qlast: Optional[List[int]] = None
+        forced_p_tok_start: Optional[int] = None
+        if use_forced_seg and prompt_text and full_text.endswith(prompt_text):
+            prefix_text = full_text[:len(full_text) - len(prompt_text)]
+            forced = _forced_qwen_encode(prompt_text, self._tok)
+            if forced is not None:
+                prefix_ids = self._tok(prefix_text, add_special_tokens=False)["input_ids"]
+                d_prompt_ids, forced_prompt_qlast = forced
+                token_ids = prefix_ids + d_prompt_ids
+                raw_offsets = None
+            else:
+                use_forced_seg = False
+        if not use_forced_seg or forced_prompt_qlast is None:
+            try:
+                enc_full = self._tok(full_text, add_special_tokens=False, return_offsets_mapping=True)
+                token_ids = enc_full["input_ids"]
+                raw_offsets = enc_full.get("offset_mapping")
+            except Exception:
+                token_ids = self._tok(full_text, add_special_tokens=False)["input_ids"]
+                raw_offsets = None
         if token_ids.count(image_token_id) != len(counts):
             raise RuntimeError("Qwen4 image placeholders do not match the reference images.")
 
@@ -1638,7 +1664,10 @@ class _HFPlatosKeyCLIP:
         expanded_offsets: List[Optional[Tuple[int, int]]] = []
         embeds_info = []
         img_idx = 0
+        prefix_len_raw = (len(token_ids) - len(d_prompt_ids)) if forced_prompt_qlast is not None else -1
         for tok_pos, tok_id in enumerate(token_ids):
+            if tok_pos == prefix_len_raw:
+                forced_p_tok_start = len(expanded)
             if tok_id == image_token_id:
                 start_pos = len(expanded)
                 n_tok = counts[img_idx]
@@ -1689,7 +1718,28 @@ class _HFPlatosKeyCLIP:
             e_i = min(len(expanded), int(info["index"]) + int(info["size"]) + 1)
             tags[s_i:e_i] = 0
 
-        if self.spanflow_state is not None:
+        if forced_prompt_qlast is not None and forced_p_tok_start is not None and forced_p_tok_start < text.shape[1]:
+            prefix_res = apply_platos_key(text[:, :forced_p_tok_start], self.key, strength=self.strength)
+            prefix_res[:, image_mask_cpu[:forced_p_tok_start]] = (((image_states - donor_mean.float()) @ rotation.float()) *
+                                                                  self.strength + target_mean.float()).to(prefix_res.dtype)
+            sel = [forced_p_tok_start + idx for idx in forced_prompt_qlast if forced_p_tok_start + idx < text.shape[1]]
+            p_h = text[:, sel]
+            if self.spanflow_state is not None:
+                b_ids = None
+                try:
+                    q_tok = _get_qwen_target_tokenizer()
+                    q_enc = q_tok(prompt_text, return_offsets_mapping=True, add_special_tokens=False)
+                    q_offs = [(int(s), int(e)) for s, e in q_enc["offset_mapping"]][:len(sel)]
+                    if len(q_offs) == len(sel):
+                        b_ids = subtoken_bytes_from_offsets(prompt_text, q_offs)
+                except Exception:
+                    b_ids = None
+                p_res = apply_spanflow_connector(p_h, self.spanflow_state, pos=None, strength=self.strength, byte_ids=b_ids)
+            else:
+                p_res = apply_platos_key(p_h, self.key, strength=self.strength)
+            result = torch.cat([prefix_res, p_res], dim=1)
+            tags = torch.cat([tags[:forced_p_tok_start], torch.ones(p_res.shape[1], dtype=torch.long)], dim=0)
+        elif self.spanflow_state is not None:
             # Plato's Key v2: Span-Flow Connector (Purified Standardized Ridge + Span-Position Temporal SwiGLU)
             p_tok_start = None
             if prompt_text and raw_offsets is not None and full_text.endswith(prompt_text):
@@ -1937,7 +1987,19 @@ class _HFPlatosKeyCLIP:
                         h = torch.cat([all_hs[idx][0, sel].float().cpu() for idx in l_idx], dim=-1).unsqueeze(0)
                     else:
                         h = all_hs[l_idx[0]][0, sel].float().cpu().unsqueeze(0)
-                    mapped = apply_platos_key(h, self.key, strength=self.strength)
+                    if self.spanflow_state is not None:
+                        b_ids = None
+                        try:
+                            q_tok = _get_qwen_target_tokenizer()
+                            q_enc = q_tok(text, return_offsets_mapping=True, add_special_tokens=False)
+                            q_offs = [(int(s), int(e)) for s, e in q_enc["offset_mapping"]][:len(sel)]
+                            if len(q_offs) == len(sel):
+                                b_ids = subtoken_bytes_from_offsets(text, q_offs)
+                        except Exception:
+                            b_ids = None
+                        mapped = apply_spanflow_connector(h, self.spanflow_state, pos=None, strength=self.strength, byte_ids=b_ids)
+                    else:
+                        mapped = apply_platos_key(h, self.key, strength=self.strength)
                     meta = {
                         "pooled_output": torch.zeros((1, self.key.d_target), dtype=mapped.dtype),
                         "minimax_token_tags": torch.ones((1, mapped.shape[1]), dtype=torch.long),
@@ -1945,7 +2007,7 @@ class _HFPlatosKeyCLIP:
                     out_c = [[mapped, meta]]
                     return _inject_h3_token0_sink(out_c, self.key.d_target, strength=self.strength) if self.inject_token0_sink else out_c
 
-            tok_kw = dict(return_tensors="pt", truncation=True, max_length=512, return_special_tokens_mask=True)
+            tok_kw = dict(return_tensors="pt", truncation=True, max_length=2048, return_special_tokens_mask=True)
             if use_char_ov:
                 tok_kw["return_offsets_mapping"] = True
             enc = self._tok([text], **tok_kw)
