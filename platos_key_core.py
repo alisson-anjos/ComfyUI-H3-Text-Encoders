@@ -408,14 +408,42 @@ def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch
     return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps) * weight
 
 
+def subtoken_bytes_from_offsets(text: str, offsets: list[tuple[int, int]], max_bytes: int = 16) -> torch.Tensor:
+    """Encode each target sub-token's exact UTF-8 spelling into [T, max_bytes] uint8 (0=pad, 1..255=byte+1)."""
+    out = torch.zeros((len(offsets), max_bytes), dtype=torch.uint8)
+    for i, (qs, qe) in enumerate(offsets):
+        if qe <= qs:
+            continue
+        b = text[qs:qe].encode("utf-8", errors="ignore")[:max_bytes]
+        for bi, bv in enumerate(b):
+            out[i, bi] = bv + 1 if bv < 255 else 255
+    return out
+
+
+def _apply_rope_1d(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    T, D = q.shape[2], q.shape[3]
+    half = D // 2
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=q.device, dtype=torch.float32) / half))
+    freqs = torch.outer(torch.arange(T, device=q.device, dtype=torch.float32), inv_freq)
+    cos = freqs.cos()[None, None, :, :].to(q.dtype)
+    sin = freqs.sin()[None, None, :, :].to(q.dtype)
+
+    def _rot(x: torch.Tensor) -> torch.Tensor:
+        x1, x2 = x[..., :half], x[..., half:]
+        return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+
+    return _rot(q), _rot(k)
+
+
 @torch.no_grad()
 def apply_spanflow_connector(
     x_donor: torch.Tensor,
     sf: Dict[str, torch.Tensor],
     pos: Optional[torch.Tensor] = None,
     strength: float = 1.0,
+    byte_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Apply Plato's Key v2 Span-Flow Connector (Purified Standardized Ridge + Temporal SwiGLU residual)."""
+    """Apply Plato's Key v2/v3 Span-Flow Connector (v2.0 Conv, v2.1 Self-Attn, or v3 RoPE+CharSpell)."""
     import torch.nn.functional as _F
 
     orig_dtype = x_donor.dtype
@@ -443,9 +471,51 @@ def apply_spanflow_connector(
         if p.ndim == 2:
             p = p.unsqueeze(0).expand(B, -1, -1)
 
-    h = _F.linear(torch.cat([xz, p], dim=-1), sf["in_proj.weight"].to(dev), sf["in_proj.bias"].to(dev))
-    if "qkv.weight" in sf:
+    if "byte_emb.weight" in sf:
+        # v3 Span-Flow RoPE + CharSpell (3 blocks)
+        if byte_ids is None:
+            b_t = torch.zeros((B, T, 16), dtype=torch.long, device=dev)
+        else:
+            b_t = byte_ids.to(device=dev, dtype=torch.long)
+            if b_t.ndim == 2:
+                b_t = b_t.unsqueeze(0).expand(B, -1, -1)
+        C = b_t.shape[-1]
+        be = _F.embedding(b_t.reshape(B * T, C), sf["byte_emb.weight"].to(dev), padding_idx=0).transpose(1, 2)
+        bc = _F.silu(_F.conv1d(be, sf["byte_conv.weight"].to(dev), sf["byte_conv.bias"].to(dev), padding=1))
+        bm = (b_t.reshape(B * T, C) > 0).unsqueeze(1).to(bc.dtype)
+        mean_p = (bc * bm).sum(dim=-1) / bm.sum(dim=-1).clamp(min=1.0)
+        max_p = bc.masked_fill(bm == 0, -1e4).max(dim=-1).values
+        max_p = torch.where(bm.sum(dim=-1) > 0, max_p, torch.zeros_like(max_p))
+        sp = _rms_norm(torch.cat([mean_p, max_p], dim=-1), sf["byte_norm.weight"].to(dev)).view(B, T, 128)
+        h = _F.linear(torch.cat([xz, p, sp], dim=-1), sf["in_proj.weight"].to(dev), sf["in_proj.bias"].to(dev))
+        # Block 1: Conv1d k=3,5 + SwiGLU
+        ht = _rms_norm(h, sf["norm1.weight"].to(dev)).transpose(1, 2)
+        c3 = _F.conv1d(ht, sf["conv3.weight"].to(dev), sf["conv3.bias"].to(dev), padding=1, groups=h.shape[-1])
+        c5 = _F.conv1d(ht, sf["conv5.weight"].to(dev), sf["conv5.bias"].to(dev), padding=2, groups=h.shape[-1])
+        h = h + 0.5 * (c3 + c5).transpose(1, 2)
+        g1, u1 = _F.linear(_rms_norm(h, sf["norm2.weight"].to(dev)), sf["ffn1_gu.weight"].to(dev)).chunk(2, dim=-1)
+        h = h + _F.linear(_F.silu(g1) * u1, sf["ffn1_down.weight"].to(dev))
+        # Block 2: 1D RoPE Bidirectional Self-Attention + SwiGLU
+        n_heads = 16
+        hd = h.shape[-1] // n_heads
+        q2, k2, v2 = _F.linear(_rms_norm(h, sf["norm3.weight"].to(dev)), sf["qkv2.weight"].to(dev)).chunk(3, dim=-1)
+        q2, k2 = _apply_rope_1d(q2.view(B, T, n_heads, hd).transpose(1, 2), k2.view(B, T, n_heads, hd).transpose(1, 2))
+        v2 = v2.view(B, T, n_heads, hd).transpose(1, 2)
+        a2 = _F.scaled_dot_product_attention(q2, k2, v2, is_causal=False).transpose(1, 2).contiguous().view(B, T, h.shape[-1])
+        h = h + _F.linear(a2, sf["attn_out2.weight"].to(dev))
+        g2, u2 = _F.linear(_rms_norm(h, sf["norm4.weight"].to(dev)), sf["ffn2_gu.weight"].to(dev)).chunk(2, dim=-1)
+        h = h + _F.linear(_F.silu(g2) * u2, sf["ffn2_down.weight"].to(dev))
+        # Block 3: 1D RoPE Bidirectional Self-Attention + SwiGLU -> out_proj
+        q3, k3, v3 = _F.linear(_rms_norm(h, sf["norm5.weight"].to(dev)), sf["qkv3.weight"].to(dev)).chunk(3, dim=-1)
+        q3, k3 = _apply_rope_1d(q3.view(B, T, n_heads, hd).transpose(1, 2), k3.view(B, T, n_heads, hd).transpose(1, 2))
+        v3 = v3.view(B, T, n_heads, hd).transpose(1, 2)
+        a3 = _F.scaled_dot_product_attention(q3, k3, v3, is_causal=False).transpose(1, 2).contiguous().view(B, T, h.shape[-1])
+        h = h + _F.linear(a3, sf["attn_out3.weight"].to(dev))
+        g3, u3 = _F.linear(_rms_norm(h, sf["norm6.weight"].to(dev)), sf["ffn3_gu.weight"].to(dev)).chunk(2, dim=-1)
+        delta_z = _F.linear(_F.silu(g3) * u3, sf["out_proj.weight"].to(dev), sf["out_proj.bias"].to(dev))
+    elif "qkv.weight" in sf:
         # v2.1 Span-Flow Transformer: Block 1 (Conv1d k=3,5 + SwiGLU) + Block 2 (Bidirectional Self-Attention + SwiGLU)
+        h = _F.linear(torch.cat([xz, p], dim=-1), sf["in_proj.weight"].to(dev), sf["in_proj.bias"].to(dev))
         h_n = _rms_norm(h, sf["norm1.weight"].to(dev))
         ht = h_n.transpose(1, 2)
         c3 = _F.conv1d(ht, sf["conv3.weight"].to(dev), sf["conv3.bias"].to(dev), padding=1, groups=h.shape[-1])
@@ -465,6 +535,7 @@ def apply_spanflow_connector(
         delta_z = _F.linear(_F.silu(g2) * u2, sf["out_proj.weight"].to(dev), sf["out_proj.bias"].to(dev))
     else:
         # v2.0 Span-Flow Connector: Conv1d k=3,5 + SwiGLU
+        h = _F.linear(torch.cat([xz, p], dim=-1), sf["in_proj.weight"].to(dev), sf["in_proj.bias"].to(dev))
         h = _rms_norm(h, sf["norm1.weight"].to(dev))
         ht = h.transpose(1, 2)
         c3 = _F.conv1d(ht, sf["conv3.weight"].to(dev), sf["conv3.bias"].to(dev), padding=1, groups=h.shape[-1])

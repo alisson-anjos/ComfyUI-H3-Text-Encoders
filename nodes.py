@@ -16,6 +16,7 @@ from .platos_key_core import (
     char_overlap_with_span_pos,
     load_platos_key,
     load_spanflow_state,
+    subtoken_bytes_from_offsets,
 )
 
 try:
@@ -393,23 +394,34 @@ def _forced_qwen_encode(text: str, donor_tok: Any) -> Optional[Tuple[List[int], 
 
 
 def _get_qwen_target_tokenizer():
-    """Lazily load Qwen3-VL / Qwen2.5 fast tokenizer (0 VRAM, <1ms CPU) for Char-Overlap A@H alignment."""
+    """Lazily load Qwen3-VL / Qwen2.5 fast tokenizer (0 VRAM, <1ms CPU, 100% offline) for Char-Overlap A@H alignment."""
     if _QWEN_TARGET_TOK[0] is not None:
         return _QWEN_TARGET_TOK[0]
     from transformers import AutoTokenizer
 
-    # Priority 1: ComfyUI's built-in offline qwen25_tokenizer (identical BPE vocab/merges to Qwen3-VL-32B)
+    # Priority 1: ComfyUI's built-in offline qwen25_tokenizer (identical 151k BPE vocab/merges to Qwen3-VL-32B)
     try:
         import comfy.text_encoders as _cte  # type: ignore
-        q_dir = Path(_cte.__file__).resolve().parent / "qwen25_tokenizer"
+        cte_dir = Path(_cte.__file__).resolve().parent if getattr(_cte, "__file__", None) else Path(list(_cte.__path__)[0]).resolve()
+        q_dir = cte_dir / "qwen25_tokenizer"
         if q_dir.is_dir() and (q_dir / "vocab.json").is_file():
-            _QWEN_TARGET_TOK[0] = AutoTokenizer.from_pretrained(str(q_dir), use_fast=True)
-            return _QWEN_TARGET_TOK[0]
+            try:
+                _QWEN_TARGET_TOK[0] = AutoTokenizer.from_pretrained(str(q_dir), use_fast=True, local_files_only=True)
+                return _QWEN_TARGET_TOK[0]
+            except Exception:
+                from transformers import Qwen2TokenizerFast
+                _QWEN_TARGET_TOK[0] = Qwen2TokenizerFast(
+                    vocab_file=str(q_dir / "vocab.json"),
+                    merges_file=str(q_dir / "merges.txt"),
+                )
+                return _QWEN_TARGET_TOK[0]
     except Exception:
         pass
 
-    # Priority 2: HuggingFace lightweight tokenizer.json (~11 MB, cached locally)
-    _QWEN_TARGET_TOK[0] = AutoTokenizer.from_pretrained("Qwen/Qwen3-VL-32B-Instruct", use_fast=True)
+    # Priority 2: Local HuggingFace cache only (never hit the network automatically in offline/airgapped setups)
+    _QWEN_TARGET_TOK[0] = AutoTokenizer.from_pretrained(
+        "Qwen/Qwen3-VL-32B-Instruct", use_fast=True, local_files_only=True
+    )
     return _QWEN_TARGET_TOK[0]
 
 
@@ -1694,7 +1706,7 @@ class _HFPlatosKeyCLIP:
                     for o in expanded_offsets[p_tok_start:]
                     if o is not None
                 ]
-                prefix_res = apply_spanflow_connector(text[:, :p_tok_start], self.spanflow_state, pos=None, strength=self.strength)
+                prefix_res = apply_platos_key(text[:, :p_tok_start], self.key, strength=self.strength)
                 prefix_res[:, image_mask_cpu[:p_tok_start]] = (((image_states - donor_mean.float()) @ rotation.float()) *
                                                                self.strength + target_mean.float()).to(prefix_res.dtype)
                 used_spanflow_prompt = False
@@ -1705,8 +1717,9 @@ class _HFPlatosKeyCLIP:
                         q_offs = [(int(s), int(e)) for s, e in q_enc["offset_mapping"]]
                         if q_offs:
                             A, pos_t = char_overlap_with_span_pos(q_offs, p_donor_offs)
+                            b_ids = subtoken_bytes_from_offsets(prompt_text, q_offs)
                             p_x_res = torch.matmul(A.to(dtype=text.dtype), text[:, p_tok_start:])
-                            p_res = apply_spanflow_connector(p_x_res, self.spanflow_state, pos=pos_t, strength=self.strength)
+                            p_res = apply_spanflow_connector(p_x_res, self.spanflow_state, pos=pos_t, strength=self.strength, byte_ids=b_ids)
                             result = torch.cat([prefix_res, p_res], dim=1)
                             tags = torch.cat([tags[:p_tok_start], torch.ones(p_res.shape[1], dtype=torch.long)], dim=0)
                             used_spanflow_prompt = True
@@ -1968,8 +1981,9 @@ class _HFPlatosKeyCLIP:
                         q_offs = [(int(s), int(e)) for s, e in q_enc["offset_mapping"]]
                         if q_offs and len(donor_offs) == h.shape[1]:
                             A, pos_t = char_overlap_with_span_pos(q_offs, donor_offs)
+                            b_ids = subtoken_bytes_from_offsets(text, q_offs)
                             h_res = torch.matmul(A.to(dtype=h.dtype), h)
-                            mapped = apply_spanflow_connector(h_res, self.spanflow_state, pos=pos_t, strength=self.strength)
+                            mapped = apply_spanflow_connector(h_res, self.spanflow_state, pos=pos_t, strength=self.strength, byte_ids=b_ids)
                             used_sf_ov = True
                     except Exception as exc:
                         print(f"[Plato's Key v2] SpanFlow text resample skipped: {exc}")
