@@ -33,7 +33,7 @@
       },
       "widgets_values": [
         "qwen4_35b_a3b_w4a8_gptq.safetensors",
-        "minimax_h3_32b_pk_lora_vision_qwen4_35b_a3b_w4a8.safetensors",
+        "minimax_h3_32b_pk_lora_qwen4_35b_a3b_w4a8.safetensors",
         1.0,
         "bf16",
         true,
